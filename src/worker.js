@@ -1,0 +1,195 @@
+/**
+ * XAUUSD Voice Squawk — Cloudflare Workers edition.
+ *
+ * One Durable Object ("main") holds every phone's WebSocket and the latest
+ * price, so TradingView webhooks fan out to all listeners instantly.
+ * Uses the WebSocket Hibernation API: idle time costs nothing, and phones
+ * stay connected while the object sleeps.
+ *
+ * Routes:  GET /  (index.html from /public)   GET /health
+ *          POST /webhook   POST /simulate?price=   WS /ws
+ */
+import { DurableObject } from "cloudflare:workers";
+
+const DEFAULT_SYMBOL = "XAUUSD";
+const DEFAULT_PRICE = 3650.0;
+const PRICE_RE = /(\d{3,6}(?:\.\d+)?)/;
+
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+
+export default {
+  async fetch(request, env) {
+    // Static files (index.html) are served by Workers Assets before this runs.
+    const stub = env.HUB.get(env.HUB.idFromName("main"));
+    return stub.fetch(request);
+  },
+};
+
+function toNumber(v) {
+  const n = parseFloat(String(v ?? "").replace(/,/g, "").trim());
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function parseBody(text) {
+  text = (text || "").trim();
+  if (!text) return {};
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    if (typeof parsed === "number") return { price: parsed };
+    return { text };
+  } catch {
+    return { text };
+  }
+}
+
+function normalize(data) {
+  let price = toNumber(data.price);
+  const text = String(data.text ?? "").trim().slice(0, 300);
+  if (price === null && text) {
+    const m = text.replace(/,/g, "").match(PRICE_RE);
+    if (m) price = toNumber(m[1]);
+  }
+  const payload = {
+    type: "tick",
+    symbol: String(data.symbol || DEFAULT_SYMBOL).slice(0, 20),
+    price: price === null ? null : Math.round(price * 100) / 100,
+    event: String(data.event || (text ? "text" : "move")).slice(0, 30),
+    text,
+    ts: Date.now(),
+  };
+  const tv = toNumber(data.tv_ms);
+  if (tv !== null) payload.tv_ms = Math.round(tv);
+  return payload;
+}
+
+function safeEqual(a, b) {
+  const enc = new TextEncoder();
+  const x = enc.encode(a), y = enc.encode(b);
+  if (x.byteLength !== y.byteLength) return false;
+  return crypto.subtle.timingSafeEqual(x, y);
+}
+
+export class SquawkHub extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.env = env;
+    this.latest = null;
+    this.seq = 0;
+    ctx.blockConcurrencyWhile(async () => {
+      this.latest = (await ctx.storage.get("latest")) || null;
+      this.seq = (await ctx.storage.get("seq")) || 0;
+    });
+  }
+
+  openSockets(exclude) {
+    return this.ctx.getWebSockets().filter((ws) => ws !== exclude && ws.readyState === 1);
+  }
+
+  send(ws, obj) {
+    try { ws.send(JSON.stringify(obj)); } catch { /* dead socket: runtime cleans up */ }
+  }
+
+  broadcast(obj, exclude) {
+    const msg = JSON.stringify(obj);
+    for (const ws of this.openSockets(exclude)) {
+      try { ws.send(msg); } catch {}
+    }
+  }
+
+  broadcastListeners(exclude) {
+    const count = this.openSockets(exclude).length;
+    this.broadcast({ type: "listeners", count }, exclude);
+  }
+
+  async publish(payload) {
+    this.seq += 1;
+    payload.seq = this.seq;
+    this.broadcast(payload);
+    if (payload.price !== null || !this.latest) {
+      this.latest = payload;
+      // Persist so a newly opened phone sees the last price even after hibernation.
+      this.ctx.storage.put({ latest: payload, seq: this.seq });
+    }
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const method = request.method;
+
+    if (path === "/ws") {
+      if (request.headers.get("Upgrade") !== "websocket") {
+        return new Response("Expected WebSocket", { status: 426 });
+      }
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.ctx.acceptWebSocket(server);
+      if (this.latest) this.send(server, { ...this.latest, silent: true });
+      this.broadcastListeners();
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (path === "/health" && method === "GET") {
+      return json({ status: "ok", listeners: this.openSockets().length, lock_screen_mode: false });
+    }
+
+    if (path === "/webhook" && method === "POST") {
+      let text = "";
+      try { text = await request.text(); } catch {}
+      const data = parseBody(text);
+      const secret = (this.env.WEBHOOK_SECRET || "").trim();
+      if (secret && !safeEqual(String(data.secret || ""), secret)) {
+        return json({ ok: false, error: "bad secret" }, 401);
+      }
+      const payload = normalize(data);
+      if (payload.price === null && !payload.text) {
+        return json({ ok: true, ignored: true, listeners: this.openSockets().length });
+      }
+      await this.publish(payload);
+      return json({ ok: true, listeners: this.openSockets().length });
+    }
+
+    if (path === "/simulate" && method === "POST") {
+      let price = toNumber(url.searchParams.get("price"));
+      if (price === null) {
+        const base = (this.latest && this.latest.price) || DEFAULT_PRICE;
+        price = base + (Math.random() < 0.5 ? -1 : 1) * (0.4 + Math.random() * 2.8);
+      }
+      const payload = normalize({ symbol: DEFAULT_SYMBOL, price, event: "simulate" });
+      await this.publish(payload);
+      return json({ ok: true, price: payload.price, listeners: this.openSockets().length });
+    }
+
+    // The phone page asks for these; lock-screen audio needs the Mac version.
+    if (path === "/settings") {
+      return json({ ok: true, lock_screen_mode: false, voices: [] });
+    }
+    if (path === "/say") return json({ ok: true, stream_listeners: 0 });
+    if (path === "/stream.mp3") {
+      return json({ ok: false, error: "Lock-screen mode is only available on the Mac version" }, 503);
+    }
+
+    return json({ ok: false, error: "not found" }, 404);
+  }
+
+  // ---- WebSocket Hibernation handlers ----
+  async webSocketMessage(ws, message) {
+    if (typeof message === "string" && message.trim().toLowerCase() === "ping") {
+      this.send(ws, { type: "pong", ts: Date.now() });
+    }
+  }
+
+  async webSocketClose(ws, code) {
+    try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch {}
+    this.broadcastListeners(ws);
+  }
+
+  async webSocketError(ws) {
+    this.broadcastListeners(ws);
+  }
+}

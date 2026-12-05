@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>XAUUSD Voice Squawk</title>
+<style>
+  :root{
+    --bg:#0b0d10;--panel:#14171c;--line:#232830;--text:#e8eaed;--muted:#8a919c;
+    --up:#22c55e;--down:#ef4444;--gold:#e0b84b;--warn:#f59e0b;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif}
+  body{padding:max(12px,env(safe-area-inset-top)) 14px max(16px,env(safe-area-inset-bottom))}
+  .wrap{max-width:560px;margin:0 auto}
+  .bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .pill{font-size:11px;font-weight:700;letter-spacing:.06em;padding:5px 9px;border-radius:999px;
+    border:1px solid var(--line);color:var(--muted);background:var(--panel)}
+  .pill.ok{color:var(--up);border-color:#1d4d30}
+  .pill.bad{color:var(--warn);border-color:#5a4214}
+  .pill.dim{margin-left:auto}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;margin-top:12px}
+  .sym{color:var(--gold);font-weight:700;letter-spacing:.12em;font-size:13px}
+  .price{font-variant-numeric:tabular-nums;font-weight:800;font-size:clamp(56px,18vw,96px);
+    line-height:1.05;margin:6px 0 4px;transition:color .25s}
+  .price.up{color:var(--up)} .price.down{color:var(--down)}
+  .meta{display:flex;justify-content:space-between;color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
+  .delta.up{color:var(--up)} .delta.down{color:var(--down)}
+  .lat{margin-top:8px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .lat b{color:var(--text);font-weight:600}
+  .spoken{margin-top:10px;font-size:13px;color:var(--muted);min-height:18px}
+  button{font:inherit;cursor:pointer;border-radius:12px;border:1px solid var(--line);
+    background:#1b1f26;color:var(--text);padding:12px 14px;font-weight:600}
+  button:active{transform:scale(.98)}
+  #toggle{width:100%;margin-top:12px;padding:20px;font-size:20px;letter-spacing:.08em;font-weight:800;
+    background:var(--gold);color:#111;border:none}
+  #toggle.on{background:#2a1416;color:var(--down);border:1px solid #5b2226}
+  .row{display:flex;gap:8px;margin-top:10px}
+  .row button{flex:1}
+  label{display:block;font-size:12px;color:var(--muted);margin:12px 0 6px;letter-spacing:.04em}
+  label b{color:var(--text);font-weight:600}
+  select,input[type=text]{width:100%;font:inherit;font-size:16px;color:var(--text);background:#0f1216;
+    border:1px solid var(--line);border-radius:10px;padding:10px}
+  input[type=range]{width:100%;accent-color:var(--gold)}
+  .log{max-height:260px;overflow-y:auto;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+  .log div{display:flex;gap:10px;padding:6px 0;border-bottom:1px solid var(--line)}
+  .log .t{color:var(--muted);flex:0 0 64px}
+  .log .p{flex:0 0 72px;font-weight:700}
+  .log .e{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .log .up{color:var(--up)} .log .down{color:var(--down)} .log .alert{color:var(--gold)}
+  h3{margin:0;font-size:12px;letter-spacing:.1em;color:var(--muted)}
+  .foot{color:var(--muted);font-size:11px;text-align:center;margin-top:14px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <span id="connPill" class="pill bad">RECONNECTING</span>
+    <span id="wakePill" class="pill">NORMAL</span>
+    <span id="listenPill" class="pill dim">0 LISTENING</span>
+  </div>
+
+  <div class="card">
+    <div class="sym" id="sym">XAUUSD</div>
+    <div class="price" id="price">----.--</div>
+    <div class="meta">
+      <span class="delta" id="delta">waiting for first tick</span>
+      <span id="updated">--:--:--</span>
+    </div>
+    <div class="lat" id="lat">Latency: waiting for a live tick</div>
+    <div class="spoken" id="spoken"></div>
+  </div>
+
+  <button id="toggle">START SQUAWK</button>
+  <div class="row">
+    <button id="testBtn">Test Earphones</button>
+    <button id="simBtn">Simulate Tick</button>
+  </div>
+
+  <div class="card">
+    <h3>CONTROLS</h3>
+    <label>Mode</label>
+    <select id="mode">
+      <option value="stream">Lock-screen (works when locked)</option>
+      <option value="browser">Browser voice (screen on, fastest)</option>
+    </select>
+    <div class="lat" id="modeNote"></div>
+    <label>Key levels (comma-separated)</label>
+    <input type="text" id="levels" inputmode="decimal" autocomplete="off" spellcheck="false">
+    <label>Voice</label>
+    <select id="voice"></select>
+    <label>Speed <b id="rateVal">1.20</b></label>
+    <input type="range" id="rate" min="0.9" max="1.6" step="0.05">
+    <label>Min move to announce <b id="thrVal">$0.00</b></label>
+    <input type="range" id="thr" min="0" max="5" step="0.25">
+  </div>
+
+  <div class="card">
+    <h3>LIVE LOG</h3>
+    <div class="log" id="log"></div>
+  </div>
+  <div class="foot">Lock-screen mode: lock the phone freely, but don't swipe this tab/browser away.</div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const synth = window.speechSynthesis || null;
+
+  // ---------- persisted settings ----------
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem("sq_" + k); return v === null ? d : v; } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem("sq_" + k, String(v)); } catch (e) {} }
+  };
+  const settings = {
+    levels: store.get("levels", "3650.32, 3630"),
+    voice: store.get("voice", ""),
+    svoice: store.get("svoice", ""),
+    mode: store.get("mode", "stream"),
+    rate: parseFloat(store.get("rate", "1.20")),
+    thr: parseFloat(store.get("thr", "0")),
+  };
+
+  // ---------- state ----------
+  let active = false;
+  let lastPrice = null;
+  let lastSpokenPrice = null;
+  let history = [];            // [{t, p}] last 10 s
+  let audioCtx = null, keepAliveOsc = null;
+  let wakeLock = null;
+  let ws = null, backoff = 1000, pingTimer = null, reconnectTimer = null;
+  let speakTimer = null;
+  // latency: clockOffset = server clock - phone clock (ms), from ping/pong
+  let clockOffset = null, pingSentAt = 0, bestRtt = Infinity;
+  const latHist = [];
+  let streamAvail = true, serverVoices = [], streamAudio = null, streamRetry = null, syncTimer = null;
+  const streamMode = () => settings.mode === "stream" && streamAvail;
+
+  // ---------- speech formatting ----------
+  function speakPrice(p) {
+    const s = Math.abs(Number(p)).toFixed(2);
+    const [intPart, dec] = s.split(".");
+    let words;
+    if (intPart.length === 4) {
+      const hi = intPart.slice(0, 2), lo = intPart.slice(2);
+      if (lo === "00") words = hi + " hundred";
+      else if (lo[0] === "0") words = hi + " oh " + lo[1];
+      else words = hi + " " + lo;
+    } else {
+      words = intPart;
+    }
+    if (dec[0] !== "0") words += " point " + dec[0];
+    return words;
+  }
+
+  function parseLevels(str) {
+    return str.split(/[,\s]+/).map((x) => parseFloat(x)).filter((x) => isFinite(x) && x > 0);
+  }
+
+  // ---------- speech engine ----------
+  let voices = [];
+  function loadVoices() {
+    if (streamMode()) { loadServerVoices(); return; }
+    if (!synth) return;
+    voices = synth.getVoices();
+    const sel = $("voice");
+    const current = settings.voice;
+    sel.innerHTML = "";
+    const def = document.createElement("option");
+    def.value = ""; def.textContent = "System default";
+    sel.appendChild(def);
+    const sorted = voices.slice().sort((a, b) => {
+      const ae = /^en/i.test(a.lang) ? 0 : 1, be = /^en/i.test(b.lang) ? 0 : 1;
+      return ae - be || a.name.localeCompare(b.name);
+    });
+    for (const v of sorted) {
+      const o = document.createElement("option");
+      o.value = v.voiceURI; o.textContent = v.name + " (" + v.lang + ")";
+      if (v.voiceURI === current) o.selected = true;
+      sel.appendChild(o);
+    }
+  }
+
+  function loadServerVoices() {
+    const sel = $("voice");
+    sel.innerHTML = "";
+    const def = document.createElement("option");
+    def.value = ""; def.textContent = "Mac default voice";
+    sel.appendChild(def);
+    for (const v of serverVoices) {
+      const o = document.createElement("option");
+      o.value = v; o.textContent = v;
+      if (v === settings.svoice) o.selected = true;
+      sel.appendChild(o);
+    }
+  }
+
+  function pushSettings() {
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => {
+      fetch("/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ levels: settings.levels, thr: settings.thr, rate: settings.rate, voice: settings.svoice }) })
+        .catch(() => {});
+    }, 250);
+  }
+
+  async function initServer() {
+    try {
+      const r = await fetch("/settings"); const d = await r.json();
+      streamAvail = !!d.lock_screen_mode; serverVoices = d.voices || [];
+    } catch (e) { streamAvail = false; }
+    if (!streamAvail) {
+      $("mode").value = "browser";
+      $("mode").querySelector('option[value="stream"]').disabled = true;
+    }
+    renderMode(); loadVoices(); pushSettings();
+  }
+
+  function renderMode() {
+    $("mode").value = streamMode() ? "stream" : "browser";
+    $("modeNote").textContent = streamMode()
+      ? "Your Mac speaks and streams audio. You can lock the phone. Adds ~1-2 s delay."
+      : (streamAvail ? "Fastest, but stops when the phone locks or you switch apps."
+                     : "Lock-screen mode is only in the Mac version. This one needs the screen on.");
+  }
+
+  function startStream() {
+    stopStream();
+    streamAudio = new Audio("/stream.mp3?t=" + Date.now());
+    streamAudio.preload = "none";
+    const retry = () => {
+      if (!active || !streamMode()) return;
+      clearTimeout(streamRetry);
+      streamRetry = setTimeout(() => { if (active && streamMode()) startStream(); }, 1500);
+    };
+    streamAudio.addEventListener("error", retry);
+    streamAudio.addEventListener("ended", retry);
+    streamAudio.play().catch(() => { $("spoken").textContent = "Tap START SQUAWK again to allow audio"; });
+    if ("mediaSession" in navigator) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({ title: "XAUUSD Squawk", artist: "Live gold callouts" });
+        navigator.mediaSession.setActionHandler("pause", () => { if (active) $("toggle").click(); });
+        navigator.mediaSession.setActionHandler("stop", () => { if (active) $("toggle").click(); });
+      } catch (e) {}
+    }
+  }
+
+  function stopStream() {
+    clearTimeout(streamRetry);
+    if (streamAudio) {
+      try { streamAudio.pause(); streamAudio.removeAttribute("src"); streamAudio.load(); } catch (e) {}
+      streamAudio = null;
+    }
+  }
+
+  function say(text, force) {
+    if (streamMode()) {
+      if (active || force) $("spoken").textContent = "\u{1F50A} " + text + " (via Mac)";
+      return;
+    }
+    if (!synth || (!active && !force)) return;
+    $("spoken").textContent = "\u{1F50A} " + text;
+    synth.cancel();
+    clearTimeout(speakTimer);
+    speakTimer = setTimeout(() => {
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = settings.rate;
+      u.pitch = 1; u.volume = 1;
+      const v = voices.find((x) => x.voiceURI === settings.voice);
+      if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = "en-US"; }
+      synth.speak(u);
+    }, 60);
+  }
+
+  // ---------- audio unlock + keep-alive ----------
+  function unlockAudio() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        if (!audioCtx) audioCtx = new AC();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+        const buf = audioCtx.createBuffer(1, 1, 22050);
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf; src.connect(audioCtx.destination); src.start(0);
+        if (!keepAliveOsc) {
+          // Inaudible tone keeps the mobile audio session from going idle.
+          const g = audioCtx.createGain(); g.gain.value = 0.0001;
+          keepAliveOsc = audioCtx.createOscillator();
+          keepAliveOsc.frequency.value = 20;
+          keepAliveOsc.connect(g).connect(audioCtx.destination);
+          keepAliveOsc.start();
+        }
+      }
+    } catch (e) {}
+    if (synth) {
+      try {
+        synth.cancel();
+        const u = new SpeechSynthesisUtterance(" ");
+        u.volume = 0;
+        synth.speak(u);
+        synth.resume();
+      } catch (e) {}
+    }
+  }
+
+  function stopKeepAlive() {
+    try { if (keepAliveOsc) { keepAliveOsc.stop(); keepAliveOsc.disconnect(); } } catch (e) {}
+    keepAliveOsc = null;
+  }
+
+  // ---------- wake lock ----------
+  async function acquireWake() {
+    if (!("wakeLock" in navigator) || !active) { renderWake(); return; }
+    try {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => { wakeLock = null; renderWake(); });
+    } catch (e) { wakeLock = null; }
+    renderWake();
+  }
+  async function releaseWake() {
+    try { if (wakeLock) await wakeLock.release(); } catch (e) {}
+    wakeLock = null; renderWake();
+  }
+  function renderWake() {
+    const p = $("wakePill");
+    if (wakeLock) { p.textContent = "SCREEN AWAKE"; p.className = "pill ok"; }
+    else { p.textContent = "NORMAL"; p.className = "pill"; }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && active) {
+      acquireWake();
+      if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+      if (synth) synth.resume();
+    }
+  });
+
+  // ---------- tick handling ----------
+  function fmtTime(ms) {
+    const d = new Date(ms || Date.now());
+    return d.toLocaleTimeString([], { hour12: false });
+  }
+
+  function addLog(time, price, cls, desc) {
+    const log = $("log");
+    const row = document.createElement("div");
+    row.innerHTML = '<span class="t"></span><span class="p"></span><span class="e"></span>';
+    row.children[0].textContent = time;
+    row.children[1].textContent = price;
+    row.children[1].className = "p " + cls;
+    row.children[2].textContent = desc;
+    if (cls === "alert") row.children[2].className = "e alert";
+    log.prepend(row);
+    while (log.children.length > 30) log.lastChild.remove();
+  }
+
+  function handleTick(msg) {
+    const price = msg.price === null || msg.price === undefined ? null : Number(msg.price);
+    const text = (msg.text || "").trim();
+    const now = Date.now();
+    if (msg.symbol) $("sym").textContent = msg.symbol;
+
+    // Text-only alert (e.g., footprint delta / POC)
+    if (price === null || !isFinite(price)) {
+      if (text) {
+        addLog(fmtTime(msg.ts), "—", "alert", text);
+        if (!msg.silent) say(text);
+      }
+      return;
+    }
+
+    const prev = lastPrice;
+    const delta = prev === null ? 0 : price - prev;
+    const dir = delta > 0 ? "up" : delta < 0 ? "down" : "flat";
+
+    // Display
+    const el = $("price");
+    el.textContent = price.toFixed(2);
+    el.className = "price " + (dir === "flat" ? "" : dir);
+    const d = $("delta");
+    const evt = (msg.event || "move").toUpperCase();
+    d.textContent = (prev === null ? "" : (delta >= 0 ? "+" : "") + delta.toFixed(2) + "  ·  ") + evt;
+    d.className = "delta " + (dir === "flat" ? "" : dir);
+    $("updated").textContent = fmtTime(msg.ts);
+
+    // Spike window (10 s)
+    history.push({ t: now, p: price });
+    history = history.filter((h) => now - h.t <= 10000);
+    // Spike only if THIS tick pushes the 10 s range to >= $4 (new high or new low),
+    // so small ticks right after a spike aren't mislabelled.
+    const older = history.slice(0, -1).map((h) => h.p);
+    const spike = !msg.silent && older.length > 0 && delta !== 0 &&
+      (price >= Math.max(...older) || price <= Math.min(...older)) &&
+      older.some((p) => Math.abs(price - p) >= 4);
+
+    // Level crossings
+    const crossings = [];
+    if (prev !== null) {
+      for (const L of parseLevels(settings.levels)) {
+        if (prev < L && price >= L) crossings.push("Alert, gold crossed above " + speakPrice(L));
+        else if (prev > L && price <= L) crossings.push("Alert, gold dropped below " + speakPrice(L));
+      }
+    }
+
+    lastPrice = price;
+
+    let logDesc = evt + (text ? " · " + text : "");
+    if (crossings.length) logDesc = "LEVEL · " + logDesc;
+    if (spike) logDesc = "SPIKE · " + logDesc;
+    if (msg._lat !== null && msg._lat !== undefined) logDesc += " · " + fmtMs(msg._lat);
+    addLog(fmtTime(msg.ts), price.toFixed(2), crossings.length ? "alert" : dir, logDesc);
+
+    if (msg.silent) return;
+
+    // Build speech, priority order
+    let speech;
+    if (crossings.length) {
+      speech = crossings.join(". ");
+    } else if (text) {
+      speech = text;
+    } else {
+      const ref = lastSpokenPrice === null ? prev : lastSpokenPrice;
+      const moveFromSpoken = ref === null ? Infinity : Math.abs(price - ref);
+      if (moveFromSpoken < settings.thr && !spike) return;
+      const word = dir === "up" ? "up, " : dir === "down" ? "down, " : prev === null ? "" : "unchanged, ";
+      speech = word + speakPrice(price);
+    }
+    if (spike) speech = "Spike. " + speech;
+    lastSpokenPrice = price;
+    say(speech);
+  }
+
+  // ---------- websocket ----------
+  function setConn(ok) {
+    const p = $("connPill");
+    p.textContent = ok ? "LIVE" : "RECONNECTING";
+    p.className = "pill " + (ok ? "ok" : "bad");
+  }
+
+  function connect() {
+    clearTimeout(reconnectTimer);
+    const proto = location.protocol === "https:" ? "wss://" : "ws://";
+    try { ws = new WebSocket(proto + location.host + "/ws"); }
+    catch (e) { scheduleReconnect(); return; }
+    ws.onopen = () => {
+      setConn(true); backoff = 1000;
+      clearInterval(pingTimer);
+      sendPing(); setTimeout(sendPing, 1500);
+      pingTimer = setInterval(sendPing, 25000);
+    };
+    ws.onmessage = (ev) => {
+      let msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.type === "listeners") {
+        $("listenPill").textContent = msg.count + " LISTENING";
+      } else if (msg.type === "pong") {
+        handlePong(msg);
+      } else if (msg.type === "tick") {
+        msg._lat = recordLatency(msg);
+        handleTick(msg);
+      }
+    };
+    ws.onclose = () => { setConn(false); clearInterval(pingTimer); scheduleReconnect(); };
+    ws.onerror = () => { try { ws.close(); } catch (e) {} };
+  }
+  function sendPing() {
+    try { pingSentAt = Date.now(); ws.send("ping"); } catch (e) {}
+  }
+  function handlePong(msg) {
+    if (!pingSentAt) return;
+    const now = Date.now(), rtt = now - pingSentAt;
+    pingSentAt = 0;
+    // Keep the offset from the fastest round trip seen (most accurate).
+    if (rtt <= bestRtt * 1.5 || clockOffset === null) {
+      bestRtt = Math.min(bestRtt, rtt);
+      clockOffset = msg.ts - (now - rtt / 2);
+    }
+  }
+  function fmtMs(ms) { return ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : Math.max(0, Math.round(ms)) + "ms"; }
+  function recordLatency(msg) {
+    if (msg.silent || !msg.ts) return null;
+    const net = clockOffset === null ? null : Math.max(0, Date.now() + clockOffset - msg.ts);
+    const tv = msg.tv_ms ? Math.max(0, msg.ts - msg.tv_ms) : null;
+    const total = (tv || 0) + (net || 0);
+    if (tv !== null) { latHist.push(total); if (latHist.length > 20) latHist.shift(); }
+    let html = "Latency: ";
+    if (tv !== null) html += "TV→server <b>" + fmtMs(tv) + "</b> · ";
+    html += "server→phone <b>" + (net === null ? "syncing" : fmtMs(net)) + "</b>";
+    if (tv !== null) {
+      const avg = latHist.reduce((a, b) => a + b, 0) / latHist.length;
+      html += " · total <b>" + fmtMs(total) + "</b> (avg " + fmtMs(avg) + ", max " + fmtMs(Math.max(...latHist)) + ")";
+    } else if (msg.event !== "simulate") {
+      html += " · TV timing needs the updated Pine script";
+    }
+    $("lat").innerHTML = html;
+    return tv !== null ? total : net;
+  }
+  function scheduleReconnect() {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connect, backoff);
+    backoff = Math.min(backoff * 2, 10000);
+  }
+  // Mobile browsers silently kill sockets in background; reconnect on return.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && (!ws || ws.readyState > 1)) { backoff = 1000; connect(); }
+  });
+  window.addEventListener("online", () => { backoff = 1000; connect(); });
+
+  // ---------- controls ----------
+  function renderToggle() {
+    const b = $("toggle");
+    b.textContent = active ? "STOP SQUAWK" : "START SQUAWK";
+    b.className = active ? "on" : "";
+  }
+  $("toggle").addEventListener("click", () => {
+    active = !active;
+    if (active) {
+      acquireWake();
+      lastSpokenPrice = null;
+      if (streamMode()) {
+        startStream();
+        pushSettings();
+        const hello = lastPrice !== null ? "Squawk on. Gold " + speakPrice(lastPrice) : "Squawk on";
+        setTimeout(() => fetch("/say", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: hello }) }).catch(() => {}), 1200);
+        $("spoken").textContent = "Lock-screen mode on. You can lock the phone now.";
+      } else {
+        unlockAudio();
+        say(lastPrice !== null ? "Squawk on. Gold " + speakPrice(lastPrice) : "Squawk on");
+      }
+    } else {
+      stopStream();
+      if (synth) synth.cancel();
+      stopKeepAlive();
+      releaseWake();
+      $("spoken").textContent = "";
+    }
+    renderToggle();
+  });
+
+  $("testBtn").addEventListener("click", () => {
+    const sample = lastPrice !== null ? lastPrice : 3656.42;
+    if (streamMode()) {
+      if (!active) { $("spoken").textContent = "Press START SQUAWK first, then Test."; return; }
+      fetch("/say", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "Test. up, " + speakPrice(sample) }) }).catch(() => {});
+      $("spoken").textContent = "Test sent to the Mac voice (arrives in ~1-2 s)";
+      return;
+    }
+    unlockAudio();
+    say("Test. up, " + speakPrice(sample), true);
+  });
+
+  $("simBtn").addEventListener("click", async () => {
+    const b = $("simBtn");
+    if (!active) { unlockAudio(); }
+    b.disabled = true;
+    try {
+      const r = await fetch("/simulate", { method: "POST" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      if (!active) $("spoken").textContent = "Tick sent — press START SQUAWK to hear ticks";
+    } catch (e) {
+      $("spoken").textContent = "Simulate failed: " + e.message;
+    } finally { b.disabled = false; }
+  });
+
+  const levelsEl = $("levels");
+  levelsEl.value = settings.levels;
+  levelsEl.addEventListener("change", () => {
+    settings.levels = levelsEl.value; store.set("levels", settings.levels); pushSettings();
+    levelsEl.value = parseLevels(settings.levels).join(", ");
+  });
+
+  $("voice").addEventListener("change", (e) => {
+    if (streamMode()) { settings.svoice = e.target.value; store.set("svoice", settings.svoice); pushSettings(); }
+    else { settings.voice = e.target.value; store.set("voice", settings.voice); }
+  });
+  $("mode").addEventListener("change", (e) => {
+    const wasActive = active;
+    if (wasActive) $("toggle").click();          // stop current mode cleanly
+    settings.mode = e.target.value; store.set("mode", settings.mode);
+    renderMode(); loadVoices();
+    $("spoken").textContent = "Mode changed. Press START SQUAWK.";
+  });
+
+  const rateEl = $("rate");
+  rateEl.value = settings.rate;
+  $("rateVal").textContent = settings.rate.toFixed(2);
+  rateEl.addEventListener("input", () => {
+    settings.rate = parseFloat(rateEl.value); store.set("rate", settings.rate);
+    $("rateVal").textContent = settings.rate.toFixed(2); pushSettings();
+  });
+
+  const thrEl = $("thr");
+  thrEl.value = settings.thr;
+  $("thrVal").textContent = "$" + settings.thr.toFixed(2);
+  thrEl.addEventListener("input", () => {
+    settings.thr = parseFloat(thrEl.value); store.set("thr", settings.thr);
+    $("thrVal").textContent = "$" + settings.thr.toFixed(2); pushSettings();
+  });
+
+  if (synth) {
+    loadVoices();
+    if (typeof synth.onvoiceschanged !== "undefined") synth.onvoiceschanged = loadVoices;
+    else synth.addEventListener && synth.addEventListener("voiceschanged", loadVoices);
+  } else {
+    $("spoken").textContent = "This browser has no speech support.";
+  }
+
+  renderToggle(); renderWake(); renderMode(); connect(); initServer();
+})();
+</script>
+</body>
+</html>
