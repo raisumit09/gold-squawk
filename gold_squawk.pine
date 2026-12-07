@@ -1,35 +1,85 @@
 //@version=6
 indicator("XAUUSD Voice Squawk Feed", overlay=true)
 
-// ───────────────────────── Inputs ─────────────────────────
-minMoveUsd    = input.float(1.50, "Min move to send (USD)", minval=0.05, step=0.25)
-heartbeatSec  = input.int(60, "Heartbeat every (sec)", minval=20)
-cooldownSec   = input.int(15, "Cooldown between alerts (sec)", minval=15, tooltip="TradingView pauses any alert that fires more than 15 times in 3 minutes. 15 sec cooldown = max 12 per 3 min.")
-webhookSecret = input.string("", "Webhook secret (optional)")
+// ════════════════════ Inputs ════════════════════
+grpA = "Adaptive volatility"
+moveAtrMult  = input.float(0.5,  "Move threshold = × 1h avg 1-min range", minval=0.1, step=0.1, group=grpA)
+minMoveFloor = input.float(0.50, "Never below (USD)", minval=0.05, step=0.05, group=grpA)
+fastRatio    = input.float(1.6,  "FAST if 3-min ATR ≥ × 1h ATR", minval=1.0, step=0.1, group=grpA)
+burstMult    = input.float(2.0,  "FAST if current 1-min candle ≥ × 1h ATR", minval=1.0, step=0.1, group=grpA)
+calmRatio    = input.float(0.7,  "CALM if 3-min ATR ≤ × 1h ATR", minval=0.1, maxval=1.0, step=0.05, group=grpA)
+fastHoldSec  = input.int(120,    "Stay FAST at least (sec)", minval=30, group=grpA)
 
-// varip = survives intrabar ticks on the realtime bar (plain var would roll back every tick)
-varip float lastSentPrice = na
-varip int   lastSentTime  = 0
+grpT = "Timing per mode (sec). Cooldown min 15 = TradingView's 15-alerts-per-3-min limit"
+cdFast = input.int(15,  "FAST   cooldown", minval=15, group=grpT, inline="f")
+hbFast = input.int(30,  "heartbeat",       minval=20, group=grpT, inline="f")
+cdNorm = input.int(20,  "NORMAL cooldown", minval=15, group=grpT, inline="n")
+hbNorm = input.int(60,  "heartbeat",       minval=20, group=grpT, inline="n")
+cdCalm = input.int(30,  "CALM   cooldown", minval=15, group=grpT, inline="c")
+hbCalm = input.int(120, "heartbeat",       minval=20, group=grpT, inline="c")
 
-// ───────────────────────── Logic ─────────────────────────
+webhookSecret = input.string("", "Webhook secret", group="Webhook")
+
+// ════════════════════ Volatility (designed for a 1-minute chart) ════════════════════
+atrFast  = ta.atr(3)       // last 3 minutes
+atrBase  = ta.atr(60)      // last hour
+barRange = high - low      // current 1-min candle so far
+baseMove = math.max(minMoveFloor, moveAtrMult * nz(atrBase, minMoveFloor / moveAtrMult))
+
+// varip = keeps its value across live ticks inside the same bar
+varip float  lastSentPrice = na
+varip int    lastSentTime  = 0
+varip int    fastUntil     = 0
+varip string regime        = "NORMAL"
+varip string sentRegime    = "NORMAL"
+
+// 1) Detect the market mode
+if barstate.isrealtime and not na(atrBase) and atrBase > 0
+    nowMs   = timenow
+    bigJump = not na(lastSentPrice) and math.abs(close - lastSentPrice) >= 2.5 * baseMove
+    hotNow  = atrFast >= fastRatio * atrBase or barRange >= burstMult * atrBase or bigJump
+    if hotNow
+        fastUntil := nowMs + fastHoldSec * 1000
+    calmNow = atrFast <= calmRatio * atrBase and barRange < atrBase
+    regime := nowMs < fastUntil ? "FAST" : calmNow ? "CALM" : "NORMAL"
+
+// 2) Settings for the current mode
+moveNeed = regime == "FAST" ? baseMove * 0.6 : regime == "CALM" ? baseMove * 1.5 : baseMove
+cdSec    = regime == "FAST" ? cdFast : regime == "CALM" ? cdCalm : cdNorm
+hbSec    = regime == "FAST" ? hbFast : regime == "CALM" ? hbCalm : hbNorm
+
+// 3) Decide whether to send
 if barstate.isrealtime
     nowMs          = timenow
-    cooldownPassed = nowMs - lastSentTime >= cooldownSec * 1000
-    heartbeatDue   = nowMs - lastSentTime >= heartbeatSec * 1000
-    bigMove        = na(lastSentPrice) or math.abs(close - lastSentPrice) >= minMoveUsd
-    if cooldownPassed and (bigMove or heartbeatDue)
-        evt     = bigMove ? "move" : "heartbeat"
-        payload = '{"secret":"' + webhookSecret + '","symbol":"' + syminfo.ticker + '","price":' + str.tostring(close, "#.##") + ',"event":"' + evt + '","tv_ms":' + str.tostring(timenow, "#") + '}'
+    elapsed        = nowMs - lastSentTime
+    cooldownPassed = elapsed >= cdSec * 1000
+    heartbeatDue   = elapsed >= hbSec * 1000
+    bigMove        = na(lastSentPrice) or math.abs(close - lastSentPrice) >= moveNeed
+    regimeChanged  = regime != sentRegime
+    if cooldownPassed and (bigMove or heartbeatDue or regimeChanged)
+        evt     = regimeChanged ? "regime" : bigMove ? "move" : "heartbeat"
+        payload = '{"secret":"' + webhookSecret + '","symbol":"' + syminfo.ticker + '","price":' + str.tostring(close, "#.##") + ',"event":"' + evt + '","regime":"' + regime + '","tv_ms":' + str.tostring(timenow, "#") + '}'
         alert(payload, alert.freq_all)
         lastSentPrice := close
         lastSentTime  := nowMs
+        sentRegime    := regime
 
-// ───────────────────────── Status table ─────────────────────────
-var table info = table.new(position.top_right, 2, 2, bgcolor=color.new(color.black, 75), border_width=1, border_color=color.new(color.gray, 70))
+// ════════════════════ Status box ════════════════════
+var table info = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 75), border_width=1, border_color=color.new(color.gray, 70))
 if barstate.islast
+    regCol   = regime == "FAST" ? color.rgb(239, 68, 68) : regime == "CALM" ? color.rgb(96, 165, 250) : color.rgb(34, 197, 94)
     priceTxt = na(lastSentPrice) ? "—" : str.tostring(lastSentPrice, "#.##")
     agoTxt   = lastSentTime == 0 ? "—" : str.tostring(math.round((timenow - lastSentTime) / 1000)) + "s"
-    table.cell(info, 0, 0, "Squawk sent", text_color=color.gray, text_size=size.small)
-    table.cell(info, 1, 0, priceTxt, text_color=color.rgb(224, 184, 75), text_size=size.small)
-    table.cell(info, 0, 1, "Since last", text_color=color.gray, text_size=size.small)
-    table.cell(info, 1, 1, agoTxt, text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 0, "Mode",        text_color=color.gray,  text_size=size.small)
+    table.cell(info, 1, 0, regime,        text_color=regCol,      text_size=size.small)
+    table.cell(info, 0, 1, "Move needed", text_color=color.gray,  text_size=size.small)
+    table.cell(info, 1, 1, "$" + str.tostring(moveNeed, "#.##") + " / " + str.tostring(cdSec) + "-" + str.tostring(hbSec) + "s", text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 2, "1h avg range", text_color=color.gray, text_size=size.small)
+    table.cell(info, 1, 2, "$" + str.tostring(nz(atrBase), "#.##"), text_color=color.white, text_size=size.small)
+    table.cell(info, 0, 3, "Squawk sent", text_color=color.gray,  text_size=size.small)
+    table.cell(info, 1, 3, priceTxt,      text_color=color.rgb(224, 184, 75), text_size=size.small)
+    table.cell(info, 0, 4, "Since last",  text_color=color.gray,  text_size=size.small)
+    table.cell(info, 1, 4, agoTxt,        text_color=color.white, text_size=size.small)
+    if timeframe.period != "1"
+        table.cell(info, 0, 5, "⚠ Switch chart", text_color=color.orange, text_size=size.small)
+        table.cell(info, 1, 5, "to 1 minute",    text_color=color.orange, text_size=size.small)

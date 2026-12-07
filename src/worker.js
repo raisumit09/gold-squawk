@@ -64,6 +64,8 @@ function normalize(data) {
   };
   const tv = toNumber(data.tv_ms);
   if (tv !== null) payload.tv_ms = Math.round(tv);
+  const regime = String(data.regime || "").toUpperCase();
+  if (["FAST", "NORMAL", "CALM"].includes(regime)) payload.regime = regime;
   return payload;
 }
 

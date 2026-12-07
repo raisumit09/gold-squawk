@@ -23,6 +23,9 @@
   .pill.ok{color:var(--up);border-color:#1d4d30}
   .pill.bad{color:var(--warn);border-color:#5a4214}
   .pill.dim{margin-left:auto}
+  .pill.fast{color:#ef4444;border-color:#5b2226}
+  .pill.normal{color:#22c55e;border-color:#1d4d30}
+  .pill.calm{color:#60a5fa;border-color:#1e3a5f}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;margin-top:12px}
   .sym{color:var(--gold);font-weight:700;letter-spacing:.12em;font-size:13px}
   .price{font-variant-numeric:tabular-nums;font-weight:800;font-size:clamp(56px,18vw,96px);
@@ -61,6 +64,7 @@
   <div class="bar">
     <span id="connPill" class="pill bad">RECONNECTING</span>
     <span id="wakePill" class="pill">NORMAL</span>
+    <span id="regimePill" class="pill" style="display:none"></span>
     <span id="listenPill" class="pill dim">0 LISTENING</span>
   </div>
 
@@ -131,6 +135,7 @@
   let lastPrice = null;
   let lastSpokenPrice = null;
   let history = [];            // [{t, p}] last 10 s
+  let regime = null;           // FAST / NORMAL / CALM from the indicator
   let audioCtx = null, keepAliveOsc = null;
   let wakeLock = null;
   let ws = null, backoff = 1000, pingTimer = null, reconnectTimer = null;
@@ -364,11 +369,25 @@
     const now = Date.now();
     if (msg.symbol) $("sym").textContent = msg.symbol;
 
+    // Volatility mode from the indicator
+    let regimePrefix = "";
+    if (msg.regime) {
+      if (!msg.silent && regime && msg.regime !== regime) {
+        if (msg.regime === "FAST") regimePrefix = "Fast market. ";
+        else if (regime === "FAST") regimePrefix = "Calming down. ";
+      }
+      regime = msg.regime;
+      const rp = $("regimePill");
+      rp.style.display = "";
+      rp.textContent = regime === "FAST" ? "FAST MARKET" : regime;
+      rp.className = "pill " + regime.toLowerCase();
+    }
+
     // Text-only alert (e.g., footprint delta / POC)
     if (price === null || !isFinite(price)) {
       if (text) {
         addLog(fmtTime(msg.ts), "—", "alert", text);
-        if (!msg.silent) say(text);
+        if (!msg.silent) say(regimePrefix + text);
       }
       return;
     }
@@ -408,7 +427,7 @@
 
     lastPrice = price;
 
-    let logDesc = evt + (text ? " · " + text : "");
+    let logDesc = evt + (msg.regime ? " · " + msg.regime : "") + (text ? " · " + text : "");
     if (crossings.length) logDesc = "LEVEL · " + logDesc;
     if (spike) logDesc = "SPIKE · " + logDesc;
     if (msg._lat !== null && msg._lat !== undefined) logDesc += " · " + fmtMs(msg._lat);
@@ -425,11 +444,12 @@
     } else {
       const ref = lastSpokenPrice === null ? prev : lastSpokenPrice;
       const moveFromSpoken = ref === null ? Infinity : Math.abs(price - ref);
-      if (moveFromSpoken < settings.thr && !spike) return;
+      if (moveFromSpoken < settings.thr && !spike && !regimePrefix) return;
       const word = dir === "up" ? "up, " : dir === "down" ? "down, " : prev === null ? "" : "unchanged, ";
       speech = word + speakPrice(price);
     }
     if (spike) speech = "Spike. " + speech;
+    speech = regimePrefix + speech;
     lastSpokenPrice = price;
     say(speech);
   }
