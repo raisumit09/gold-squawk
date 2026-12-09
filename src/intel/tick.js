@@ -1,11 +1,10 @@
 // Runs once a minute (Cloudflare Cron). Does all network I/O, then hands results
 // to IntelHub. Each step is isolated: one failing source never stops the rest.
 
-import { fetchFeed, fetchGoogleNews, fetchGdelt, fetchCalendar, fetchBls, fetchFred, sendTelegram } from "./sources.js";
+import { fetchFeed, fetchGoogleNews, fetchGdelt, fetchCalendar, fetchBls, fetchFred, sendTelegram, fetchTreasury, fetchDxyDaily } from "./sources.js";
 import { scoreBatch, writeOverview } from "./ai.js";
 import { lookup, parseBls, parseFred, expectedBlsPeriod } from "./calendar.js";
 
-const FRED_MACRO = ["DGS10", "DGS2", "DFII10", "DTWEXBGS"];
 
 export function intelStub(env) { return env.INTEL.get(env.INTEL.idFromName("main")); }
 export function squawkStub(env) { return env.HUB.get(env.HUB.idFromName("main")); }
@@ -103,19 +102,22 @@ export async function runTick(env, nowArg) {
     }, log);
   }
 
-  // ---- 4. Daily macro closes from FRED (fallback when no live TradingView macro feed) ----
-  if (plan.fredDue && env.FRED_API_KEY) {
-    await step(env, "fred", "FRED daily yields/USD", async () => {
-      let n = 0;
-      for (const s of FRED_MACRO) {
-        const j = await fetchFred(env, s, "lin", 2);
-        const obs = (j.observations || []).filter((o) => o.value !== ".");
-        for (const o of obs.reverse()) {
-          await hub(env, "/internal/macro", { symbol: s, price: +o.value, date: o.date, source: "FRED", last: s === FRED_MACRO.at(-1) });
-          n++;
-        }
+  // ---- 4. Daily macro closes (keyless): US Treasury yields + real yield, DXY from ECB rates ----
+  if (plan.macroDue) {
+    await step(env, "macro", "Daily yields & USD (US Treasury, ECB)", async () => {
+      const posts = [];
+      const nom = await fetchTreasury(env, "daily_treasury_yield_curve", ["BC_2YEAR", "BC_10YEAR"]);
+      for (const r of nom) {
+        if (r.BC_10YEAR !== null) posts.push({ symbol: "US10Y", price: r.BC_10YEAR, date: r.date, source: "US Treasury (daily)" });
+        if (r.BC_2YEAR !== null) posts.push({ symbol: "US02Y", price: r.BC_2YEAR, date: r.date, source: "US Treasury (daily)" });
       }
-      return n;
+      const real = await fetchTreasury(env, "daily_treasury_real_yield_curve", ["TC_10YEAR"]).catch(() => []);
+      for (const r of real) if (r.TC_10YEAR !== null) posts.push({ symbol: "DFII10", price: r.TC_10YEAR, date: r.date, source: "US Treasury (daily)" });
+      const dxy = await fetchDxyDaily(env).catch(() => []);
+      for (const r of dxy) posts.push({ symbol: "DXY", price: r.value, date: r.date, time: "13:15:00", source: "Computed from ECB rates (daily)" });
+      for (const p of posts) await hub(env, "/internal/macro", p);
+      await hub(env, "/internal/macro", { done: true });
+      return posts.length;
     }, log);
   }
 

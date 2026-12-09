@@ -135,6 +135,56 @@ export async function fetchFred(env, series, units = "lin", limit = 3) {
   return r.json();
 }
 
+// ---------- keyless daily macro: US Treasury yield curves + ECB FX (for DXY) ----------
+function treasuryRows(xml, fields) {
+  const rows = [];
+  for (const b of String(xml).match(/<m:properties>[\s\S]*?<\/m:properties>/g) || []) {
+    const date = (/<d:NEW_DATE[^>]*>([^<]+)</.exec(b) || [])[1];
+    if (!date) continue;
+    const row = { date: date.slice(0, 10) };
+    for (const f of fields) {
+      const v = parseFloat((new RegExp(`<d:${f}[^>]*>([^<]*)<`).exec(b) || [])[1]);
+      row[f] = Number.isFinite(v) ? v : null;
+    }
+    rows.push(row);
+  }
+  return rows.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// kind: "daily_treasury_yield_curve" (BC_2YEAR, BC_10YEAR) or "daily_treasury_real_yield_curve" (TC_10YEAR)
+export async function fetchTreasury(env, kind, fields) {
+  const d = new Date();
+  const ym = (y, m) => `${y}${String(m).padStart(2, "0")}`;
+  const months = [ym(d.getUTCFullYear(), d.getUTCMonth() + 1)];
+  const prev = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1));
+  months.push(ym(prev.getUTCFullYear(), prev.getUTCMonth() + 1));
+  let rows = [];
+  for (const m of months) {
+    const r = await xfetch(env, `https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=${kind}&field_tdr_date_value_month=${m}`, {}, "treasury");
+    if (!r.ok) throw new Error(`US Treasury ${kind}: HTTP ${r.status}`);
+    rows = treasuryRows(await r.text(), fields).concat(rows);
+    if (rows.length >= 2) break;
+  }
+  return rows.slice(-2);
+}
+
+// ICE US Dollar Index formula applied to ECB reference rates (base USD).
+export function dxyFromRates(r) {
+  const need = ["EUR", "JPY", "GBP", "CAD", "SEK", "CHF"];
+  if (!need.every((k) => r[k] > 0)) return null;
+  const v = 50.14348112 * Math.pow(1 / r.EUR, -0.576) * Math.pow(r.JPY, 0.136) * Math.pow(1 / r.GBP, -0.119) *
+    Math.pow(r.CAD, 0.091) * Math.pow(r.SEK, 0.042) * Math.pow(r.CHF, 0.036);
+  return +v.toFixed(3);
+}
+
+export async function fetchDxyDaily(env) {
+  const start = new Date(Date.now() - 12 * 86400e3).toISOString().slice(0, 10);
+  const r = await xfetch(env, `https://api.frankfurter.dev/v1/${start}..?base=USD&symbols=EUR,JPY,GBP,CAD,SEK,CHF`, {}, "fx");
+  if (!r.ok) throw new Error(`ECB rates (Frankfurter): HTTP ${r.status}`);
+  const j = await r.json();
+  return Object.keys(j.rates || {}).sort().slice(-2).map((date) => ({ date, value: dxyFromRates(j.rates[date]) })).filter((x) => x.value);
+}
+
 // ---------- Telegram ----------
 export async function sendTelegram(env, text) {
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;

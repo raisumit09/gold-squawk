@@ -146,7 +146,7 @@
     if (!q) return `<div class="icard"><div class="k">${esc(title)}</div><div class="v muted">Unavailable</div><div class="m">No configured source</div></div>`;
     return `<div class="icard"><div class="k">${esc(q.label === q.symbol ? title : q.label)}</div>
       <div class="v">${num(q.price, dp)}${unit}</div>
-      <div class="m">${q.chg !== null ? signed(q.chg, dp) + " vs ~24h · " : ""}${esc(q.status)}</div>
+      <div class="m">${q.chg !== null ? signed(q.chg, dp) + ` vs ${esc(q.vs || "~24h")} · ` : ""}${esc(q.status)}</div>
       <div class="m">${esc(q.source)} · ${tIST(q.ts, { day: "2-digit", month: "short" })} IST</div>
       ${q.range12h ? `<div class="m">12h range ${num(q.range12h.lo)} – ${num(q.range12h.hi)}</div>` : ""}</div>`;
   }

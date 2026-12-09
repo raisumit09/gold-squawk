@@ -157,7 +157,7 @@ export class IntelHub extends DurableObject {
     return {
       settings: { feeds: s.feeds, newsQueries: s.newsQueries, gdeltQueries: s.gdeltQueries },
       pending, budget, calendarDue: now - calLast > 2 * H, snapshot: snap, poll, digestDue,
-      fredDue: now - this.get("fred:last", 0) > 3 * H,
+      macroDue: now - this.get("macro:last", 0) > 2 * H,
     };
   }
 
@@ -431,13 +431,14 @@ export class IntelHub extends DurableObject {
     this.run("INSERT INTO ticks(ts, symbol, price, source) VALUES(?,?,?,?)", ts, String(symbol).toUpperCase(), p, source);
   }
   recordMacro(b, now) {
+    if (b.done) { this.set("macro:last", now); return; }
     const sym = String(b.symbol || "").toUpperCase();
     if (!sym) return;
-    if (b.source === "FRED") {
-      // Daily close: store as one tick per observation date (dedupe by ts)
-      const ts = Date.parse(b.date + "T21:00:00Z");
-      if (!this.one("SELECT 1 AS x FROM ticks WHERE symbol=? AND ts=?", sym, ts)) this.recordTick(sym, b.price, ts, "FRED (daily)");
-      if (b.last) this.set("fred:last", now);
+    if (b.date) {
+      // Daily close: one tick per observation date (deduped), never later than now
+      const ts = Math.min(Date.parse(`${b.date}T${b.time || "21:00:00"}Z`), now);
+      if (!this.one("SELECT 1 AS x FROM ticks WHERE symbol=? AND ts=? AND source=?", sym, ts, b.source))
+        this.recordTick(sym, b.price, ts, b.source || "daily");
     } else {
       this.recordTick(sym, b.price, b.ts || now, b.source || "TradingView");
     }
@@ -446,11 +447,18 @@ export class IntelHub extends DurableObject {
   quote(symbol, now, liveFor = 2 * H) {
     const last = this.lastPrice(symbol);
     if (!last) return null;
-    const ref = this.lastPrice(symbol, last.ts - 20 * H);
-    const live = !String(last.source).includes("FRED") && now - last.ts < liveFor;
+    let ref = this.lastPrice(symbol, last.ts - 20 * H), since = "~24h";
+    if (!ref) {   // feed younger than a day: compare with the first tick we have (if at least 1h old)
+      const first = this.one("SELECT ts, price FROM ticks WHERE symbol=? AND ts>=? AND source NOT LIKE '%daily%' ORDER BY ts LIMIT 1", symbol, now - DAY);
+      if (first && last.ts - first.ts >= H) { ref = first; since = "since " + istHHMM(first.ts) + " IST"; }
+    }
+    const daily = /daily/i.test(String(last.source));
+    // compare with the previous observation from the same kind of source
+    const prevSame = daily ? this.one("SELECT price FROM ticks WHERE symbol=? AND source=? AND ts<? ORDER BY ts DESC LIMIT 1", symbol, last.source, last.ts) : ref;
+    const live = !daily && now - last.ts < liveFor;
     return { symbol, label: MACRO_LABEL[symbol] || symbol, price: last.price, ts: last.ts, source: last.source,
-      status: live ? "Live" : String(last.source).includes("FRED") ? "Daily close (delayed)" : "Stale",
-      chg: ref ? +(last.price - ref.price).toFixed(symbol.startsWith("US") || symbol.startsWith("D") ? 3 : 2) : null };
+      status: live ? "Live" : daily ? "Daily close (delayed)" : "Stale", vs: daily ? "prev day" : since,
+      chg: prevSame ? +(last.price - prevSame.price).toFixed(symbol === GOLD ? 2 : 3) : null };
   }
 
   snapshotData(now) {
@@ -464,7 +472,7 @@ export class IntelHub extends DurableObject {
     const y10 = pick("US10Y", "DGS10");
     const y2 = pick("US02Y", "DGS2");
     const real = this.quote("DFII10", now);
-    let mood = { label: "Unavailable", why: "Needs Gold and US10Y changes. Add the TradingView macro alerts or a FRED key." };
+    let mood = { label: "Unavailable", why: "Needs a Gold change and a US10Y change (Treasury data loads within a few minutes)." };
     if (gold?.chg != null && y10?.chg != null) {
       const g = gold.chg, y = y10.chg, d = dxy?.chg;
       if (g > 0 && y < 0) mood = { label: "Risk-off", why: "Gold up while yields fall: haven demand / softer rate expectations." };
