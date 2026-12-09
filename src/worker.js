@@ -10,6 +10,14 @@
  *          POST /webhook   POST /simulate?price=   WS /ws
  */
 import { DurableObject } from "cloudflare:workers";
+import { IntelHub } from "./intel/hub.js";
+import { runTick, intelStub } from "./intel/tick.js";
+import { xfetch } from "./intel/sources.js";
+
+export { IntelHub };
+
+// Symbols that are macro context (stored for the Brief), not spoken on the gold squawk.
+const MACRO_SYMBOLS = /^(DXY|US10Y|US02Y|US05Y|US30Y|TNX|DX1!|USDJPY|EURUSD|SPX|VIX)$/i;
 
 const DEFAULT_SYMBOL = "XAUUSD";
 const DEFAULT_PRICE = 3650.0;
@@ -22,12 +30,68 @@ const json = (data, status = 200) =>
   });
 
 export default {
-  async fetch(request, env) {
-    // Static files (index.html) are served by Workers Assets before this runs.
+  async fetch(request, env, ctx) {
+    // Static files (index.html, intel.js) are served by Workers Assets before this runs.
+    const url = new URL(request.url);
+    const path = url.pathname;
+    if (path.startsWith("/internal/")) return json({ error: "not found" }, 404);
+
+    if (path.startsWith("/api/")) {
+      const isWrite = request.method === "POST";
+      const adminPaths = ["/api/settings", "/api/actual", "/api/journal", "/api/telegram/chats", "/api/run"];
+      if ((isWrite || adminPaths.slice(3).includes(path)) && adminPaths.includes(path)) {
+        if (!env.ADMIN_KEY) return json({ error: "Set the ADMIN_KEY secret in Cloudflare to enable admin actions." }, 403);
+        if (request.headers.get("X-Admin-Key") !== env.ADMIN_KEY) return json({ error: "Wrong admin key" }, 401);
+      }
+      if (path === "/api/telegram/chats") return telegramChats(env);
+      if (path === "/api/run") { const log = await runTick(env); return json({ ok: true, log }); }
+      if (path === "/api/config") return json(configFlags(env));
+      return intelStub(env).fetch(request);
+    }
+
+    if (path === "/webhook" && request.method === "POST") {
+      const text = await request.text().catch(() => "");
+      const data = parseBody(text);
+      const sym = String(data.symbol || "").trim();
+      if (sym && MACRO_SYMBOLS.test(sym)) {
+        const secret = (env.WEBHOOK_SECRET || "").trim();
+        if (secret && !safeEqual(String(data.secret || ""), secret)) return json({ ok: false, error: "bad secret" }, 401);
+        const price = toNumber(data.price);
+        if (price === null) return json({ ok: true, ignored: true });
+        ctx.waitUntil(intelStub(env).fetch("https://intel/internal/macro", { method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ symbol: sym.toUpperCase().replace("TNX", "US10Y"), price, ts: Date.now(), source: "TradingView" }) }));
+        return json({ ok: true, macro: sym.toUpperCase() });
+      }
+      return env.HUB.get(env.HUB.idFromName("main")).fetch(new Request(request.url, { method: "POST", body: text, headers: request.headers }));
+    }
+
     const stub = env.HUB.get(env.HUB.idFromName("main"));
     return stub.fetch(request);
   },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runTick(env).catch((e) => console.log("tick failed", e?.stack || e)));
+  },
 };
+
+function configFlags(env) {
+  return { ai: { gemini: !!env.GEMINI_API_KEY, groq: !!env.GROQ_API_KEY }, telegram: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID),
+    telegramBot: !!env.TELEGRAM_BOT_TOKEN, bls: !!env.BLS_API_KEY, fred: !!env.FRED_API_KEY, admin: !!env.ADMIN_KEY,
+    webhookSecret: !!env.WEBHOOK_SECRET };
+}
+
+async function telegramChats(env) {
+  if (!env.TELEGRAM_BOT_TOKEN) return json({ error: "Add the TELEGRAM_BOT_TOKEN secret first." }, 400);
+  const r = await xfetch(env, `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getUpdates`, {}, "telegram");
+  const j = await r.json().catch(() => ({}));
+  const chats = {};
+  for (const u of j.result || []) {
+    const c = u.message?.chat || u.channel_post?.chat;
+    if (c) chats[c.id] = { id: c.id, name: c.title || [c.first_name, c.last_name].filter(Boolean).join(" ") || c.username, type: c.type };
+  }
+  return json({ chats: Object.values(chats), hint: "Send any message to your bot first, then reload this." });
+}
 
 function toNumber(v) {
   const n = parseFloat(String(v ?? "").replace(/,/g, "").trim());
@@ -112,6 +176,12 @@ export class SquawkHub extends DurableObject {
     this.seq += 1;
     payload.seq = this.seq;
     this.broadcast(payload);
+    if (payload.price !== null && this.env.INTEL) {
+      const stub = this.env.INTEL.get(this.env.INTEL.idFromName("main"));
+      this.ctx.waitUntil(stub.fetch("https://intel/internal/tick", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbol: "XAUUSD", price: payload.price, ts: payload.ts, source: payload.event === "simulate" ? "Simulated" : "TradingView" }) })
+        .catch(() => {}));
+    }
     if (payload.price !== null || !this.latest) {
       this.latest = payload;
       // Persist so a newly opened phone sees the last price even after hibernation.
@@ -134,6 +204,13 @@ export class SquawkHub extends DurableObject {
       if (this.latest) this.send(server, { ...this.latest, silent: true });
       this.broadcastListeners();
       return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (path === "/internal/announce" && method === "POST") {
+      const b = await request.json().catch(() => ({}));
+      if (b.alert) this.broadcast({ type: "intel_alert", ...b.alert, ts: Date.now() });
+      if (b.speak) this.broadcast({ type: "tick", symbol: "XAUUSD", price: null, event: "intel", text: String(b.speak).slice(0, 300), ts: Date.now(), intel: true });
+      return json({ ok: true });
     }
 
     if (path === "/health" && method === "GET") {

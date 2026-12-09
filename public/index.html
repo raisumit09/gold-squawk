@@ -7,6 +7,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>XAUUSD Voice Squawk</title>
+<link rel="stylesheet" href="/intel.css">
 <style>
   :root{
     --bg:#0b0d10;--panel:#14171c;--line:#232830;--text:#e8eaed;--muted:#8a919c;
@@ -56,6 +57,10 @@
   .log .e{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .log .up{color:var(--up)} .log .down{color:var(--down)} .log .alert{color:var(--gold)}
   h3{margin:0;font-size:12px;letter-spacing:.1em;color:var(--muted)}
+  details.fold>summary{list-style:none;cursor:pointer;display:flex;justify-content:space-between}
+  details.fold>summary::-webkit-details-marker{display:none}
+  details.fold>summary::after{content:'▾';color:var(--muted)}
+  details.fold[open]>summary::after{content:'▴'}
   .foot{color:var(--muted);font-size:11px;text-align:center;margin-top:14px}
 </style>
 </head>
@@ -85,8 +90,8 @@
     <button id="simBtn">Simulate Tick</button>
   </div>
 
-  <div class="card">
-    <h3>CONTROLS</h3>
+  <details class="card fold" id="ctlFold">
+    <summary><h3>CONTROLS</h3></summary>
     <label>Mode</label>
     <select id="mode">
       <option value="stream">Lock-screen (works when locked)</option>
@@ -101,15 +106,18 @@
     <input type="range" id="rate" min="0.9" max="1.6" step="0.05">
     <label>Min move to announce <b id="thrVal">$0.00</b></label>
     <input type="range" id="thr" min="0" max="5" step="0.25">
-  </div>
+  </details>
 
-  <div class="card">
-    <h3>LIVE LOG</h3>
+  <details class="card fold">
+    <summary><h3>LIVE LOG</h3></summary>
     <div class="log" id="log"></div>
-  </div>
+  </details>
   <div class="foot">Lock-screen mode: lock the phone freely, but don't swipe this tab/browser away.</div>
 </div>
 
+<div class="intel" id="intel"></div>
+<script>if (matchMedia("(min-width:900px)").matches) document.getElementById("ctlFold").open = true;</script>
+<script src="/intel.js" defer></script>
 <script>
 (() => {
   "use strict";
@@ -263,7 +271,24 @@
     }
   }
 
+  let alertSpeaking = false;
+  // Alerts queue behind each other; price callouts never interrupt an alert.
+  function sayAlert(text) {
+    if (!synth || !active || streamMode()) return;
+    $("spoken").textContent = "\u{1F6A8} " + text;
+    clearTimeout(speakTimer);
+    if (!alertSpeaking) synth.cancel();           // drop any stale price callout first
+    alertSpeaking = true;
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = Math.min(settings.rate, 1.15); u.pitch = 1; u.volume = 1;
+    const v = voices.find((x) => x.voiceURI === settings.voice);
+    if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = "en-US"; }
+    u.onend = u.onerror = () => { if (!synth.pending) alertSpeaking = false; };
+    setTimeout(() => synth.speak(u), alertSpeaking ? 0 : 60);
+  }
+
   function say(text, force) {
+    if (alertSpeaking && synth && (synth.speaking || synth.pending)) return;
     if (streamMode()) {
       if (active || force) $("spoken").textContent = "\u{1F50A} " + text + " (via Mac)";
       return;
@@ -387,7 +412,7 @@
     if (price === null || !isFinite(price)) {
       if (text) {
         addLog(fmtTime(msg.ts), "—", "alert", text);
-        if (!msg.silent) say(regimePrefix + text);
+        if (!msg.silent) (msg.intel ? sayAlert(text) : say(regimePrefix + text));
       }
       return;
     }
@@ -474,6 +499,7 @@
     };
     ws.onmessage = (ev) => {
       let msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      try { window.dispatchEvent(new CustomEvent("squawk-msg", { detail: msg })); } catch (e) {}
       if (msg.type === "listeners") {
         $("listenPill").textContent = msg.count + " LISTENING";
       } else if (msg.type === "pong") {

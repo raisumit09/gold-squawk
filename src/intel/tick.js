@@ -1,0 +1,164 @@
+// Runs once a minute (Cloudflare Cron). Does all network I/O, then hands results
+// to IntelHub. Each step is isolated: one failing source never stops the rest.
+
+import { fetchFeed, fetchGoogleNews, fetchGdelt, fetchCalendar, fetchBls, fetchFred, sendTelegram } from "./sources.js";
+import { scoreBatch, writeOverview } from "./ai.js";
+import { lookup, parseBls, parseFred, expectedBlsPeriod } from "./calendar.js";
+
+const FRED_MACRO = ["DGS10", "DGS2", "DFII10", "DTWEXBGS"];
+
+export function intelStub(env) { return env.INTEL.get(env.INTEL.idFromName("main")); }
+export function squawkStub(env) { return env.HUB.get(env.HUB.idFromName("main")); }
+
+async function hub(env, path, body) {
+  const r = await intelStub(env).fetch("https://intel" + path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  return r.json();
+}
+
+async function step(env, key, name, fn, log) {
+  try {
+    const count = await fn();
+    await hub(env, "/internal/source", { key, name, ok: true, count: typeof count === "number" ? count : undefined });
+    log.push(`${key}: ok${typeof count === "number" ? ` (${count})` : ""}`);
+  } catch (e) {
+    await hub(env, "/internal/source", { key, name, ok: false, error: String(e?.message || e) });
+    log.push(`${key}: ERROR ${e?.message || e}`);
+  }
+}
+
+export async function runTick(env, nowArg) {
+  const now = nowArg || Date.now();
+  const m = Math.floor(now / 60000);
+  const log = [];
+  const plan = await hub(env, "/internal/plan", { now });
+  const cfg = plan.settings || {};
+
+  // ---- 1. News: official feeds, Google News, GDELT ----
+  const all = !!env.TEST_ALL_SOURCES;
+  const feeds = (cfg.feeds || []).filter((f, i) => all || m % Math.max(1, f.every || 5) === i % Math.max(1, f.every || 5)).slice(0, 3);
+  for (const f of feeds) {
+    await step(env, "feed:" + f.url, f.name, async () => {
+      const items = await fetchFeed(env, f);
+      return (await hub(env, "/internal/ingest", { items })).added;
+    }, log);
+  }
+  const nq = cfg.newsQueries || [];
+  if (nq.length && (all || m % 2 === 0)) {
+    const q = nq[Math.floor(m / 2) % nq.length];
+    await step(env, "gnews", "Google News search", async () => {
+      const items = await fetchGoogleNews(env, q);
+      return (await hub(env, "/internal/ingest", { items })).added;
+    }, log);
+  }
+  const gq = cfg.gdeltQueries || [];
+  if (gq.length && (all || m % 5 === 0)) {
+    const q = gq[Math.floor(m / 5) % gq.length];
+    await step(env, "gdelt", "GDELT global news", async () => {
+      const items = await fetchGdelt(env, q);
+      return (await hub(env, "/internal/ingest", { items })).added;
+    }, log);
+  }
+
+  // ---- 2. AI analysis of pending stories (one batch per minute) ----
+  if (plan.pending?.length) {
+    const res = await scoreBatch(env, plan.pending, plan.budget);
+    await hub(env, "/internal/scored", { ids: plan.pending.map((p) => p.id), results: res.results, provider: res.provider, errors: res.errors });
+    log.push(`ai: ${res.provider || "none"} scored ${Object.keys(res.results).length}/${plan.pending.length}${res.errors.length ? " errors: " + res.errors.join(" | ") : ""}`);
+  }
+
+  // ---- 3. Economic calendar ----
+  if (plan.calendarDue) {
+    await step(env, "calendar", "Economic calendar (ForexFactory)", async () => {
+      const events = await fetchCalendar(env);
+      await hub(env, "/internal/calendar", { events });
+      return events.length;
+    }, log);
+  }
+  if (plan.snapshot?.length || plan.poll?.length) {
+    await step(env, "actuals", "Official actuals (BLS/FRED)", async () => {
+      const all = [...(plan.snapshot || []).map((e) => ({ ...e, mode: "snap" })), ...(plan.poll || []).map((e) => ({ ...e, mode: "poll" }))];
+      const data = await fetchOfficial(env, all);
+      let n = 0;
+      for (const e of plan.snapshot || []) {
+        const src = lookup(e.title, e.country)?.src;
+        const d = src ? data[src.series] : null;
+        await hub(env, "/internal/snapshot", { id: e.id, pre_period: d && e.ts > now ? d.period : null });
+      }
+      for (const e of plan.poll || []) {
+        const reg = lookup(e.title, e.country);
+        const d = data[reg.src.series];
+        if (!d || d.value === null || !Number.isFinite(d.value)) continue;
+        const fresh = e.pre_period ? d.period !== e.pre_period
+          : reg.src.type === "bls" ? d.period === expectedBlsPeriod(e.ts)
+          : Date.parse(d.period) > e.ts - 12 * 86400e3;
+        if (!fresh) continue;
+        const dp = reg.unit === "%" ? 1 : reg.unit === "M" ? 2 : 0;
+        await hub(env, "/internal/actual", { id: e.id, actual: d.value, dp, revisedPrev: d.prevValue,
+          source: reg.src.type === "bls" ? `BLS (${reg.src.series})` : `FRED (${reg.src.series})`,
+          url: reg.src.type === "bls" ? `https://data.bls.gov/timeseries/${reg.src.series}` : `https://fred.stlouisfed.org/series/${reg.src.series}` });
+        n++;
+      }
+      return n;
+    }, log);
+  }
+
+  // ---- 4. Daily macro closes from FRED (fallback when no live TradingView macro feed) ----
+  if (plan.fredDue && env.FRED_API_KEY) {
+    await step(env, "fred", "FRED daily yields/USD", async () => {
+      let n = 0;
+      for (const s of FRED_MACRO) {
+        const j = await fetchFred(env, s, "lin", 2);
+        const obs = (j.observations || []).filter((o) => o.value !== ".");
+        for (const o of obs.reverse()) {
+          await hub(env, "/internal/macro", { symbol: s, price: +o.value, date: o.date, source: "FRED", last: s === FRED_MACRO.at(-1) });
+          n++;
+        }
+      }
+      return n;
+    }, log);
+  }
+
+  // ---- 5. Morning digest ----
+  if (plan.digestDue) {
+    await step(env, "digest", "Morning digest", async () => {
+      const f = await hub(env, "/internal/digest/facts", {});
+      const ov = await writeOverview(env, f.facts, plan.budget);
+      const saved = await hub(env, "/internal/digest/save", { overview: ov.text, used: ov.used });
+      if (saved.send) await sendTelegram(env, saved.tg);
+      return 1;
+    }, log);
+  }
+
+  // ---- 6. Alerts: Telegram + spoken squawk + page banner ----
+  const alerts = await hub(env, "/internal/alerts/claim", {});
+  for (const a of alerts) {
+    if (a.telegram) { try { await sendTelegram(env, a.tg); } catch (e) { log.push("telegram: " + e.message); } }
+    try {
+      await squawkStub(env).fetch("https://squawk/internal/announce", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ speak: a.speak, alert: { id: a.id, kind: a.kind, ref: a.ref, severity: a.severity, title: a.title, link: a.link } }),
+      });
+    } catch (e) { log.push("announce: " + e.message); }
+  }
+  if (alerts.length) log.push(`alerts: ${alerts.length}`);
+  return log;
+}
+
+// Fetch BLS (batched) + FRED series needed by snapshot/poll events.
+async function fetchOfficial(env, events) {
+  const bls = {}, fred = {};
+  for (const e of events) {
+    const src = lookup(e.title, e.country)?.src;
+    if (!src) continue;
+    if (src.type === "bls" && env.BLS_API_KEY) bls[src.series] = src;
+    if (src.type === "fred" && env.FRED_API_KEY) fred[src.series] = src;
+  }
+  const out = {};
+  if (Object.keys(bls).length) Object.assign(out, parseBls(await fetchBls(env, Object.keys(bls)), bls));
+  for (const [series, spec] of Object.entries(fred).slice(0, 4)) {
+    const v = parseFred(await fetchFred(env, series, spec.units, 3), spec);
+    if (v) out[series] = v;
+  }
+  return out;
+}

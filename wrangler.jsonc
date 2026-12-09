@@ -5,8 +5,15 @@
   "compatibility_date": "2025-09-01",
   "assets": { "directory": "./public" },
   "durable_objects": {
-    "bindings": [{ "name": "HUB", "class_name": "SquawkHub" }]
+    "bindings": [
+      { "name": "HUB", "class_name": "SquawkHub" },
+      { "name": "INTEL", "class_name": "IntelHub" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SquawkHub"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["SquawkHub"] },
+    { "tag": "v2", "new_sqlite_classes": ["IntelHub"] }
+  ],
+  "triggers": { "crons": ["* * * * *"] },
   "observability": { "enabled": true }
 }

@@ -1,0 +1,662 @@
+// IntelHub: one Durable Object with its own SQLite database. It stores all news,
+// events, ticks and digests, and makes every decision. Network I/O is done by the
+// scheduled Worker (src/intel/tick.js), which keeps this object's CPU use tiny.
+
+import { DurableObject } from "cloudflare:workers";
+import {
+  DEFAULT_RULES, CATEGORIES, SEV_LABEL, classify, rulesDirection, sourceQuality,
+  impactScore, confidenceScore, freshnessScore, severityOf,
+} from "./rules.js";
+import { assess, lookup, spokenEvent, fmtValue } from "./calendar.js";
+import { DEFAULT_FEEDS, DEFAULT_NEWS_QUERIES, DEFAULT_GDELT_QUERIES } from "./sources.js";
+import { tokens, jaccard, urlKey, istDay, istHHMM, hhmmToMin, istParts, inQuietHours, escapeHtml, clampWords } from "./text.js";
+
+const H = 3600e3, MIN = 60e3, DAY = 24 * H;
+const GOLD = "XAUUSD";
+const MACRO_LABEL = { DXY: "US Dollar Index", US10Y: "US 10Y yield", US02Y: "US 2Y yield", US30Y: "US 30Y yield",
+  DFII10: "10Y real yield (TIPS)", DGS10: "US 10Y yield", DGS2: "US 2Y yield", DTWEXBGS: "Broad USD index" };
+const KEEP_COUNTRIES = { USD: ["High", "Medium"], EUR: ["High"], GBP: ["High"], JPY: ["High"], CNY: ["High"], CHF: ["High"] };
+
+export const DEFAULT_SETTINGS = {
+  digestTime: "07:00", quietStart: "", quietEnd: "", highOnly: false, speakS1: true, speakS2: false,
+  telegramS1: true, telegramS2: true, telegramDigest: true, speakEvents: true,
+  categories: Object.fromEntries(Object.keys(CATEGORIES).map((k) => [k, true])),
+  levels: [], extraKeywords: [],
+  feeds: DEFAULT_FEEDS, newsQueries: DEFAULT_NEWS_QUERIES, gdeltQueries: DEFAULT_GDELT_QUERIES,
+  rules: { bullish: DEFAULT_RULES.bullish, bearish: DEFAULT_RULES.bearish, categoryDefault: DEFAULT_RULES.categoryDefault,
+    negative: DEFAULT_RULES.negative },
+  aiDailyCap: { gemini: 450, groq: 300 },
+};
+
+const nn = (v) => (v === undefined ? null : v);
+const json = (data, status = 200) => new Response(JSON.stringify(data), {
+  status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+
+export class IntelHub extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.env = env;
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS stories(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, snippet TEXT,
+        first_seen INTEGER, last_updated INTEGER, category TEXT, tokens TEXT, source_count INTEGER DEFAULT 1,
+        quality TEXT, official INTEGER DEFAULT 0, status TEXT, attempts INTEGER DEFAULT 0,
+        what_happened TEXT, why_gold TEXT, why_usd TEXT, transmission TEXT, gold_bias TEXT, gold_conf TEXT,
+        usd_bias TEXT, impact TEXT, confirm TEXT, invalidate TEXT, analysis_by TEXT,
+        r INTEGER, i INTEGER, c INTEGER, priority INTEGER, severity INTEGER, alerted_sev INTEGER DEFAULT 9,
+        hidden INTEGER DEFAULT 0, changed TEXT, gold_at REAL, gold_at_ts INTEGER, gold_15 REAL, gold_60 REAL);
+      CREATE INDEX IF NOT EXISTS st_upd ON stories(last_updated);
+      CREATE INDEX IF NOT EXISTS st_first ON stories(first_seen);
+      CREATE INDEX IF NOT EXISTS st_status ON stories(status);
+      CREATE TABLE IF NOT EXISTS articles(id INTEGER PRIMARY KEY AUTOINCREMENT, story_id INTEGER, url TEXT,
+        url_key TEXT UNIQUE, title TEXT, publisher TEXT, domain TEXT, quality TEXT, published_at INTEGER,
+        fetched_at INTEGER, via TEXT);
+      CREATE INDEX IF NOT EXISTS ar_story ON articles(story_id);
+      CREATE TABLE IF NOT EXISTS timeline(id INTEGER PRIMARY KEY AUTOINCREMENT, story_id INTEGER, ts INTEGER, kind TEXT, note TEXT);
+      CREATE INDEX IF NOT EXISTS tl_story ON timeline(story_id);
+      CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, title TEXT, country TEXT, ts INTEGER, impact TEXT,
+        forecast TEXT, previous TEXT, consensus TEXT, snap_at INTEGER, pre_period TEXT, actual TEXT,
+        actual_src TEXT, actual_url TEXT, actual_at INTEGER, revised_prev TEXT, surprise REAL, surprise_pct REAL,
+        verdict TEXT, gold_bias TEXT, usd_bias TEXT, conf TEXT, explain TEXT, alerted INTEGER DEFAULT 0,
+        gold_at REAL, gold_at_ts INTEGER, gold_15 REAL, gold_60 REAL, my_bias TEXT, my_note TEXT, updated INTEGER,
+        forecast_changed TEXT);
+      CREATE INDEX IF NOT EXISTS ev_ts ON events(ts);
+      CREATE TABLE IF NOT EXISTS ticks(ts INTEGER, symbol TEXT, price REAL, source TEXT);
+      CREATE INDEX IF NOT EXISTS tk_sym ON ticks(symbol, ts);
+      CREATE TABLE IF NOT EXISTS digests(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, day TEXT, data TEXT);
+      CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, ref TEXT,
+        severity INTEGER, category TEXT, title TEXT, tg TEXT, speak TEXT, sent INTEGER DEFAULT 0, link TEXT);
+      CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+    `);
+  }
+
+  // ---------------- small helpers ----------------
+  q(sql, ...b) { return this.sql.exec(sql, ...b.map(nn)).toArray(); }
+  one(sql, ...b) { return this.q(sql, ...b)[0] || null; }
+  run(sql, ...b) { this.sql.exec(sql, ...b.map(nn)); }
+  get(k, d = null) { const r = this.one("SELECT v FROM kv WHERE k=?", k); if (!r) return d; try { return JSON.parse(r.v); } catch { return d; } }
+  set(k, v) { this.run("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, JSON.stringify(v)); }
+
+  settings() {
+    const s = { ...DEFAULT_SETTINGS, ...(this.get("settings", {}) || {}) };
+    s.rules = { ...DEFAULT_SETTINGS.rules, ...(s.rules || {}) };
+    s.categories = { ...DEFAULT_SETTINGS.categories, ...(s.categories || {}) };
+    return s;
+  }
+  rules() {
+    const s = this.settings();
+    return { ...DEFAULT_RULES, ...s.rules, keywords: DEFAULT_RULES.keywords, extraKeywords: s.extraKeywords || [],
+      usdBullish: DEFAULT_RULES.usdBullish, usdBearish: DEFAULT_RULES.usdBearish };
+  }
+
+  lastPrice(symbol, beforeTs = null) {
+    return beforeTs === null
+      ? this.one("SELECT ts, price, source FROM ticks WHERE symbol=? ORDER BY ts DESC LIMIT 1", symbol)
+      : this.one("SELECT ts, price, source FROM ticks WHERE symbol=? AND ts<=? ORDER BY ts DESC LIMIT 1", symbol, beforeTs);
+  }
+
+  // ---------------- routing ----------------
+  async fetch(request) {
+    const url = new URL(request.url);
+    const p = url.pathname;
+    const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+    const now = Date.now();
+    try {
+      switch (p) {
+        // internal (called only by the Worker)
+        case "/internal/plan": return json(this.plan(now));
+        case "/internal/ingest": return json(this.ingest(body.items || [], now));
+        case "/internal/scored": return json(this.applyScores(body, now));
+        case "/internal/source": this.sourceStatus(body, now); return json({ ok: true });
+        case "/internal/calendar": return json(this.upsertCalendar(body.events || [], now));
+        case "/internal/snapshot": return json(this.snapshot(body, now));
+        case "/internal/actual": return json(this.recordActual(body, now));
+        case "/internal/tick": this.recordTick(body.symbol || GOLD, body.price, body.ts || now, body.source || "TradingView"); return json({ ok: true });
+        case "/internal/macro": this.recordMacro(body, now); return json({ ok: true });
+        case "/internal/alerts/claim": return json(this.claimAlerts(now));
+        case "/internal/digest/facts": return json(this.digestFacts(now));
+        case "/internal/digest/save": return json(this.saveDigest(body, now));
+        // public API
+        case "/api/brief": return json(this.brief(now));
+        case "/api/news": return json(this.news(url.searchParams, now));
+        case "/api/story": return json(this.story(+url.searchParams.get("id"), now));
+        case "/api/calendar": return json(this.calendar(url.searchParams, now));
+        case "/api/digest": return json(this.digest(url.searchParams.get("day")));
+        case "/api/stats": return json(this.stats());
+        case "/api/status": return json(this.status(now));
+        case "/api/settings":
+          if (request.method === "POST") return json(this.saveSettings(body));
+          return json(this.settings());
+        case "/api/actual": return json(this.recordActual({ ...body, source: "Manual entry", manual: true }, now));
+        case "/api/journal": return json(this.journal(body));
+        case "/api/alerts": return json(this.q("SELECT id, ts, kind, ref, severity, title, link FROM alerts ORDER BY ts DESC LIMIT 30"));
+        default: return json({ error: "not found" }, 404);
+      }
+    } catch (e) {
+      return json({ error: String(e?.message || e) }, 500);
+    }
+  }
+
+  // ---------------- plan (what the Worker should do this minute) ----------------
+  plan(now) {
+    const s = this.settings();
+    this.maintenance(now);
+    const day = istDay(now);
+    const used = this.get("ai:" + day, {});
+    const budget = { gemini: (s.aiDailyCap?.gemini ?? 450) - (used.gemini || 0), groq: (s.aiDailyCap?.groq ?? 300) - (used.groq || 0) };
+    const pending = this.pendingForAI();
+    const calLast = this.get("cal:last", 0);
+    const snap = this.q(`SELECT id, title, country, ts FROM events WHERE snap_at IS NULL AND ts<=? AND ts>=?`, now + 12 * MIN, now - 3 * H);
+    const poll = this.q(`SELECT id, title, country, ts, pre_period FROM events WHERE actual IS NULL AND ts<=? AND ts>=? AND country='USD'`,
+      now, now - 3 * H).filter((e) => lookup(e.title, e.country)?.src);
+    const digestMin = hhmmToMin(s.digestTime) ?? 420;
+    const p = istParts(now);
+    const digestDue = this.get("digest:last", "") !== day && p.h * 60 + p.mi >= digestMin && p.h * 60 + p.mi < digestMin + 120;
+    return {
+      settings: { feeds: s.feeds, newsQueries: s.newsQueries, gdeltQueries: s.gdeltQueries },
+      pending, budget, calendarDue: now - calLast > 2 * H, snapshot: snap, poll, digestDue,
+      fredDue: now - this.get("fred:last", 0) > 3 * H,
+    };
+  }
+
+  maintenance(now) {
+    // 1) finalize stories that AI could not score in time -> rules-only analysis
+    for (const st of this.q("SELECT id FROM stories WHERE status='pending' AND (first_seen<? OR attempts>=3)", now - 15 * MIN)) {
+      this.run("UPDATE stories SET status='rules', analysis_by='rules' WHERE id=?", st.id);
+      this.addTimeline(st.id, now, "analysis", "AI unavailable in time — rules-only analysis");
+      this.rescore(st.id, now);
+    }
+    // 2) market reaction after alerts (+15m / +60m)
+    for (const tbl of ["stories", "events"]) {
+      for (const r of this.q(`SELECT id, gold_at_ts FROM ${tbl} WHERE gold_at IS NOT NULL AND gold_60 IS NULL AND gold_at_ts<?`, now - 15 * MIN)) {
+        const p15 = this.one("SELECT price FROM ticks WHERE symbol=? AND ts>=? AND ts<=? ORDER BY ts LIMIT 1", GOLD, r.gold_at_ts + 15 * MIN, r.gold_at_ts + 30 * MIN);
+        const p60 = this.one("SELECT price FROM ticks WHERE symbol=? AND ts>=? AND ts<=? ORDER BY ts LIMIT 1", GOLD, r.gold_at_ts + 60 * MIN, r.gold_at_ts + 90 * MIN);
+        if (p15) this.run(`UPDATE ${tbl} SET gold_15=? WHERE id=? AND gold_15 IS NULL`, p15.price, r.id);
+        if (p60) this.run(`UPDATE ${tbl} SET gold_60=? WHERE id=?`, p60.price, r.id);
+        else if (now - r.gold_at_ts > 3 * H) this.run(`UPDATE ${tbl} SET gold_60=-1 WHERE id=?`, r.id); // no data
+      }
+    }
+    // 3) prune old ticks hourly
+    if (now - this.get("prune:last", 0) > H) {
+      this.run("DELETE FROM ticks WHERE ts<?", now - 30 * DAY);
+      this.set("prune:last", now);
+    }
+  }
+
+  pendingForAI() {
+    return this.q(`SELECT id, title, snippet AS desc, quality, source_count,
+        (SELECT publisher FROM articles a WHERE a.story_id=s.id ORDER BY published_at LIMIT 1) AS publisher
+      FROM stories s WHERE status='pending' AND hidden=0 ORDER BY r DESC, first_seen DESC LIMIT 12`);
+  }
+
+  sourceStatus(b, now) {
+    const st = this.get("sources", {});
+    const prev = st[b.key] || {};
+    st[b.key] = { name: b.name || b.key, ok: !!b.ok, at: now, count: b.count ?? prev.count ?? 0,
+      error: b.ok ? null : String(b.error || "").slice(0, 200), lastOk: b.ok ? now : prev.lastOk || null };
+    this.set("sources", st);
+  }
+
+  // ---------------- ingestion: filter -> dedupe -> cluster ----------------
+  ingest(items, now) {
+    const rules = this.rules();
+    let added = 0, merged = 0, skipped = 0;
+    const recent = this.q("SELECT id, tokens FROM stories WHERE last_updated>?", now - 36 * H)
+      .map((r) => ({ id: r.id, tok: JSON.parse(r.tokens || "[]") }));
+    for (const it of items) {
+      if (!it?.title || !it?.url) { skipped++; continue; }
+      if (it.published_at && now - it.published_at > 24 * H) { skipped++; continue; }   // old news is not news
+      const key = urlKey(it.url, it.title, it.publisher);
+      if (this.one("SELECT 1 AS x FROM articles WHERE url_key=?", key)) { skipped++; continue; }
+      const cls = classify(it.title, it.desc, rules);
+      const quality = it.via === "official" ? "OFFICIAL" : sourceQuality(it.domain);
+      if (cls.R === 0 || (cls.R < 2 && quality !== "OFFICIAL")) { skipped++; continue; }
+      // Official statements on tier-1 topics (Fed, inflation, labour, banking) are always highly relevant.
+      if (quality === "OFFICIAL" && CATEGORIES[cls.category]?.tier === 1) cls.R = Math.max(cls.R, 4);
+      const tok = tokens(it.title);
+      let best = null;
+      for (const r of recent) {
+        const { j, shared } = jaccard(tok, r.tok);
+        if (j >= 0.45 && shared >= 3 && (!best || j > best.j)) best = { id: r.id, j };
+      }
+      const pub = Math.min(it.published_at || now, now);
+      if (best) {
+        this.run(`INSERT OR IGNORE INTO articles(story_id,url,url_key,title,publisher,domain,quality,published_at,fetched_at,via)
+          VALUES(?,?,?,?,?,?,?,?,?,?)`, best.id, it.url, key, it.title, it.publisher, it.domain, quality, pub, now, it.via);
+        this.onNewSource(best.id, it, quality, now);
+        merged++;
+      } else {
+        const dir = rulesDirection(it.title, it.desc, cls.category, rules);
+        const official = quality === "OFFICIAL" ? 1 : 0;
+        const row = this.one(`INSERT INTO stories(title, snippet, first_seen, last_updated, category, tokens, source_count, quality,
+            official, status, gold_bias, gold_conf, usd_bias, why_gold, r, analysis_by)
+          VALUES(?,?,?,?,?,?,1,?,?,'pending',?,?,?,?,?,'rules') RETURNING id`,
+          it.title, String(it.desc || "").slice(0, 400), pub, now, cls.category, JSON.stringify(tok), quality, official,
+          dir.gold_bias, dir.gold_conf, dir.usd_bias, dir.why, cls.R);
+        this.run(`INSERT OR IGNORE INTO articles(story_id,url,url_key,title,publisher,domain,quality,published_at,fetched_at,via)
+          VALUES(?,?,?,?,?,?,?,?,?,?)`, row.id, it.url, key, it.title, it.publisher, it.domain, quality, pub, now, it.via);
+        this.addTimeline(row.id, now, "new", `First seen via ${it.publisher || it.domain || it.via}`);
+        this.rescore(row.id, now, { silent: true });
+        recent.push({ id: row.id, tok });
+        added++;
+      }
+    }
+    return { added, merged, skipped };
+  }
+
+  onNewSource(id, it, quality, now) {
+    const agg = this.one(`SELECT COUNT(DISTINCT COALESCE(NULLIF(domain,''), publisher)) AS n,
+      MAX(CASE quality WHEN 'OFFICIAL' THEN 3 WHEN 'ESTABLISHED' THEN 2 ELSE 1 END) AS q FROM articles WHERE story_id=?`, id);
+    const q = agg.q === 3 ? "OFFICIAL" : agg.q === 2 ? "ESTABLISHED" : "UNVERIFIED";
+    const before = this.one("SELECT source_count, quality FROM stories WHERE id=?", id);
+    this.run("UPDATE stories SET source_count=?, quality=?, official=?, last_updated=? WHERE id=?",
+      agg.n, q, q === "OFFICIAL" ? 1 : 0, now, id);
+    if (agg.n !== before.source_count) {
+      this.addTimeline(id, now, "source", `+ ${it.publisher || it.domain} (${quality.toLowerCase()}) · now ${agg.n} sources`);
+      this.rescore(id, now);
+    }
+  }
+
+  addTimeline(id, ts, kind, note) {
+    this.run("INSERT INTO timeline(story_id, ts, kind, note) VALUES(?,?,?,?)", id, ts, kind, note);
+  }
+
+  // Recompute R/I/C/F -> priority + severity, record changes, maybe alert.
+  rescore(id, now, { silent = false } = {}) {
+    const s = this.one("SELECT * FROM stories WHERE id=?", id);
+    if (!s) return;
+    const I = impactScore(s.impact, s.category, s.official);
+    const C = confidenceScore(s.quality, s.source_count, s.official);
+    const F = freshnessScore(s.first_seen, now);
+    const R = s.r || 1;
+    const { priority, severity } = severityOf(R, I, C, F);
+    const changes = [];
+    if (s.severity && severity !== s.severity) changes.push(`Severity ${SEV_LABEL[s.severity]} → ${SEV_LABEL[severity]}`);
+    if (s.c && C !== s.c) changes.push(`Source confidence ${s.c} → ${C}`);
+    this.run("UPDATE stories SET i=?, c=?, priority=?, severity=?, changed=COALESCE(?, changed) WHERE id=?",
+      I, C, priority, severity, changes.length ? changes.join("; ") : null, id);
+    if (changes.length && !silent) this.addTimeline(id, now, "rescore", changes.join("; "));
+    if (s.status !== "pending") this.maybeAlertStory(id, now);
+  }
+
+  // ---------------- AI results ----------------
+  applyScores(body, now) {
+    const { results = {}, ids = [], provider, errors = [] } = body;
+    const day = istDay(now);
+    if (provider) {
+      const used = this.get("ai:" + day, {});
+      used[provider] = (used[provider] || 0) + 1;
+      this.set("ai:" + day, used);
+    }
+    if (errors.length) this.set("ai:lastErrors", { at: now, errors: errors.slice(0, 4) });
+    let applied = 0;
+    for (const id of ids) {
+      const a = results[id];
+      if (!a) { this.run("UPDATE stories SET attempts=attempts+1 WHERE id=?", id); continue; }
+      const s = this.one("SELECT category, r FROM stories WHERE id=?", id);
+      if (!s) continue;
+      const category = a.category || s.category;
+      const hidden = a.relevant ? 0 : 1;
+      this.run(`UPDATE stories SET status='scored', analysis_by=?, category=?, hidden=?, what_happened=?, why_gold=?, why_usd=?,
+          transmission=?, gold_bias=?, gold_conf=?, usd_bias=?, impact=?, confirm=?, invalidate=?, r=? WHERE id=?`,
+        provider, category, hidden, a.what_happened, a.why_gold, a.why_usd, a.transmission, a.gold_bias, a.gold_conf,
+        a.usd_bias, a.impact, a.confirm, a.invalidate, hidden ? 1 : s.r, id);
+      this.addTimeline(id, now, "analysis", `Analysed by ${provider}: Gold ${a.gold_bias} (${a.gold_conf}), impact ${a.impact}${hidden ? " — marked not relevant" : ""}`);
+      this.rescore(id, now, { silent: true });
+      applied++;
+    }
+    return { applied };
+  }
+
+  // ---------------- alerts ----------------
+  maybeAlertStory(id, now) {
+    const s = this.one("SELECT * FROM stories WHERE id=?", id);
+    if (!s || s.hidden || s.status === "pending") return;
+    const st = this.settings();
+    if (s.severity > 2 || s.severity >= s.alerted_sev) return;
+    if (st.categories[s.category] === false) return;
+    if (st.highOnly && s.severity !== 1) return;
+    const art = this.one("SELECT url, publisher, published_at FROM articles WHERE story_id=? ORDER BY CASE quality WHEN 'OFFICIAL' THEN 0 WHEN 'ESTABLISHED' THEN 1 ELSE 2 END, published_at LIMIT 1", id);
+    const upgrade = s.alerted_sev !== 9;
+    const gp = this.lastPrice(GOLD);
+    this.run("UPDATE stories SET alerted_sev=?, gold_at=COALESCE(gold_at, ?), gold_at_ts=COALESCE(gold_at_ts, ?) WHERE id=?",
+      s.severity, gp?.price ?? null, gp ? now : null, id);
+    const icon = s.severity === 1 ? "🔴" : "🟠";
+    const tg = `${icon} <b>${SEV_LABEL[s.severity]}${upgrade ? " (upgraded)" : ""}</b> · Gold <b>${s.gold_bias}</b> (${(s.gold_conf || "").toLowerCase()} conf) · USD ${s.usd_bias || "MIXED"}\n` +
+      `<b>${escapeHtml(s.title)}</b>\n` +
+      (s.what_happened ? `What: ${escapeHtml(s.what_happened)}\n` : "") +
+      (s.why_gold ? `Why Gold: ${escapeHtml(s.why_gold)}\n` : "") +
+      `Impact ${s.impact || "n/a"} · ${s.source_count} source(s) · ${s.quality}\n` +
+      (art ? `<a href="${escapeHtml(art.url)}">${escapeHtml(art.publisher || "source")}</a> · ${istHHMM(art.published_at)} IST\n` : "") +
+      `<i>Informational, not financial advice.</i>`;
+    const speak = `${s.severity === 1 ? "Breaking" : "Update"}. Gold ${String(s.gold_bias).toLowerCase()}. ${clampWords(s.title, 16)}`;
+    this.run("INSERT INTO alerts(ts, kind, ref, severity, category, title, tg, speak, link) VALUES(?,?,?,?,?,?,?,?,?)",
+      now, "story", String(id), s.severity, s.category, s.title, tg, speak, art?.url || null);
+  }
+
+  claimAlerts(now) {
+    const st = this.settings();
+    const quiet = inQuietHours(now, st.quietStart, st.quietEnd);
+    const rows = this.q("SELECT * FROM alerts WHERE sent=0 ORDER BY ts LIMIT 10");
+    if (rows.length) this.run(`UPDATE alerts SET sent=1 WHERE id IN (${rows.map((r) => r.id).join(",")})`);
+    return rows.map((a) => {
+      const isEvent = a.kind === "event";
+      const telegram = !quiet && (a.severity === 1 ? st.telegramS1 : st.telegramS2);
+      const speak = (isEvent ? st.speakEvents : a.severity === 1 ? st.speakS1 : st.speakS2) && !(quiet && a.severity !== 1);
+      return { id: a.id, kind: a.kind, ref: a.ref, severity: a.severity, title: a.title, tg: a.tg,
+        speak: speak ? a.speak : null, telegram, link: a.link };
+    });
+  }
+
+  // ---------------- calendar ----------------
+  upsertCalendar(events, now) {
+    let n = 0;
+    for (const e of events) {
+      const keep = KEEP_COUNTRIES[e.country];
+      if (!keep || !keep.includes(e.impact)) continue;
+      const id = `${e.country}|${e.title}|${e.ts}`;
+      const ex = this.one("SELECT snap_at, forecast FROM events WHERE id=?", id);
+      if (!ex) {
+        this.run(`INSERT INTO events(id,title,country,ts,impact,forecast,previous,updated) VALUES(?,?,?,?,?,?,?,?)`,
+          id, e.title, e.country, e.ts, e.impact, e.forecast, e.previous, now);
+        n++;
+      } else if (!ex.snap_at) {
+        const changed = ex.forecast && e.forecast && ex.forecast !== e.forecast ? `Consensus changed ${ex.forecast} → ${e.forecast} at ${istHHMM(now)} IST` : null;
+        this.run("UPDATE events SET forecast=?, previous=?, impact=?, updated=?, forecast_changed=COALESCE(?, forecast_changed) WHERE id=?",
+          e.forecast, e.previous, e.impact, now, changed, id);
+      } else {
+        this.run("UPDATE events SET previous=COALESCE(previous, ?), updated=? WHERE id=?", e.previous, now, id);
+      }
+    }
+    this.set("cal:last", now);
+    return { inserted: n };
+  }
+
+  // Freeze the consensus that existed immediately before release.
+  snapshot(b, now) {
+    const e = this.one("SELECT * FROM events WHERE id=?", b.id);
+    if (!e || e.snap_at) return { ok: false };
+    this.run("UPDATE events SET consensus=?, snap_at=?, pre_period=? WHERE id=?",
+      e.forecast || null, now, b.pre_period || null, b.id);
+    return { ok: true };
+  }
+
+  recordActual(b, now) {
+    const e = this.one("SELECT * FROM events WHERE id=?", b.id);
+    if (!e) return { ok: false, error: "event not found" };
+    if (e.actual && !b.manual) return { ok: false, error: "already recorded" };
+    const reg = lookup(e.title, e.country);
+    const consensus = e.consensus ?? e.forecast;
+    let actual = String(b.actual ?? "").trim();
+    if (!actual) return { ok: false, error: "empty actual" };
+    if (typeof b.actual === "number") actual = fmtValue(b.actual, reg?.unit, b.dp);
+    let revised = b.revisedPrev !== undefined && b.revisedPrev !== null && Number.isFinite(+b.revisedPrev)
+      ? fmtValue(+b.revisedPrev, reg?.unit, b.dp) : null;
+    if (revised !== null && parseFloat(revised) === parseFloat(String(e.previous || "").replace(/[^0-9.-]/g, ""))) revised = null;
+    const r = assess({ title: e.title, impact: e.impact, actual, consensus, previous: e.previous, revisedPrev: revised });
+    const gp = this.lastPrice(GOLD);
+    this.run(`UPDATE events SET actual=?, actual_src=?, actual_url=?, actual_at=?, revised_prev=?, surprise=?, surprise_pct=?, verdict=?,
+        gold_bias=?, usd_bias=?, conf=?, explain=?, consensus=COALESCE(consensus, ?), snap_at=COALESCE(snap_at, ?),
+        gold_at=?, gold_at_ts=? WHERE id=?`,
+      actual, b.source || "Unknown", b.url || null, now, revised, r.surprise, r.surprise_pct, r.verdict, r.gold_bias, r.usd_bias,
+      r.conf, r.explain, consensus, now, gp?.price ?? null, gp ? now : null, b.id);
+    // Alert: High-impact USD releases -> S1, Medium -> S2
+    if (e.country === "USD" && !e.alerted) {
+      const sev = e.impact === "High" && r.verdict !== "In line" ? 1 : 2;
+      const name = reg?.name || e.title;
+      const tg = `${sev === 1 ? "🔴" : "🟠"} <b>DATA: ${escapeHtml(name)}</b>\n` +
+        `Actual <b>${escapeHtml(actual)}</b> · Consensus ${escapeHtml(consensus || "Unavailable")} · Previous ${escapeHtml(e.previous || "—")}` +
+        `${revised ? ` (rev. ${escapeHtml(revised)})` : ""}\n` +
+        `${escapeHtml(r.verdict || "")}${r.gold_bias ? ` → Gold <b>${r.gold_bias}</b>, USD ${r.usd_bias}` : ""}\n` +
+        `Source: ${escapeHtml(b.source || "")}\n<i>Informational, not financial advice.</i>`;
+      const speak = spokenEvent(name, actual, consensus, r.verdict, r.gold_bias, r.usd_bias);
+      this.run("UPDATE events SET alerted=1 WHERE id=?", b.id);
+      this.run("INSERT INTO alerts(ts, kind, ref, severity, category, title, tg, speak, link) VALUES(?,?,?,?,?,?,?,?,?)",
+        now, "event", b.id, sev, "data", `${name}: ${actual} vs ${consensus || "n/a"}`, tg, speak, b.url || null);
+    }
+    return { ok: true, ...r };
+  }
+
+  journal(b) {
+    this.run("UPDATE events SET my_bias=?, my_note=? WHERE id=?", b.my_bias || null, String(b.my_note || "").slice(0, 500), b.id);
+    return { ok: true };
+  }
+
+  // ---------------- market data ----------------
+  recordTick(symbol, price, ts, source) {
+    const p = Number(price);
+    if (!Number.isFinite(p) || p <= 0) return;
+    this.run("INSERT INTO ticks(ts, symbol, price, source) VALUES(?,?,?,?)", ts, String(symbol).toUpperCase(), p, source);
+  }
+  recordMacro(b, now) {
+    const sym = String(b.symbol || "").toUpperCase();
+    if (!sym) return;
+    if (b.source === "FRED") {
+      // Daily close: store as one tick per observation date (dedupe by ts)
+      const ts = Date.parse(b.date + "T21:00:00Z");
+      if (!this.one("SELECT 1 AS x FROM ticks WHERE symbol=? AND ts=?", sym, ts)) this.recordTick(sym, b.price, ts, "FRED (daily)");
+      if (b.last) this.set("fred:last", now);
+    } else {
+      this.recordTick(sym, b.price, b.ts || now, b.source || "TradingView");
+    }
+  }
+
+  quote(symbol, now, liveFor = 2 * H) {
+    const last = this.lastPrice(symbol);
+    if (!last) return null;
+    const ref = this.lastPrice(symbol, last.ts - 20 * H);
+    const live = !String(last.source).includes("FRED") && now - last.ts < liveFor;
+    return { symbol, label: MACRO_LABEL[symbol] || symbol, price: last.price, ts: last.ts, source: last.source,
+      status: live ? "Live" : String(last.source).includes("FRED") ? "Daily close (delayed)" : "Stale",
+      chg: ref ? +(last.price - ref.price).toFixed(symbol.startsWith("US") || symbol.startsWith("D") ? 3 : 2) : null };
+  }
+
+  snapshotData(now) {
+    const gold = this.quote(GOLD, now, 30 * MIN);
+    if (gold) {
+      const r = this.one("SELECT MIN(price) AS lo, MAX(price) AS hi FROM ticks WHERE symbol=? AND ts>=?", GOLD, now - 12 * H);
+      gold.range12h = r?.lo ? { lo: r.lo, hi: r.hi } : null;
+    }
+    const pick = (a, b) => this.quote(a, now) || this.quote(b, now);
+    const dxy = pick("DXY", "DTWEXBGS");
+    const y10 = pick("US10Y", "DGS10");
+    const y2 = pick("US02Y", "DGS2");
+    const real = this.quote("DFII10", now);
+    let mood = { label: "Unavailable", why: "Needs Gold and US10Y changes. Add the TradingView macro alerts or a FRED key." };
+    if (gold?.chg != null && y10?.chg != null) {
+      const g = gold.chg, y = y10.chg, d = dxy?.chg;
+      if (g > 0 && y < 0) mood = { label: "Risk-off", why: "Gold up while yields fall: haven demand / softer rate expectations." };
+      else if (g < 0 && y > 0) mood = { label: "Risk-on / rates pressure", why: "Gold down while yields rise: rate pressure on non-yielding Gold." };
+      else if (g > 0 && y > 0) mood = { label: "Mixed", why: "Gold up despite higher yields: haven bid or flow demand outweighing rates." };
+      else mood = { label: "Mixed", why: "Gold down despite lower yields: USD strength, liquidation or profit-taking." };
+      if (d != null) mood.why += ` USD index ${d >= 0 ? "up" : "down"} ${Math.abs(d)}.`;
+    }
+    return { gold, dxy, y10, y2, real, mood, session: sessionName(now) };
+  }
+
+  // ---------------- read APIs ----------------
+  storyOut(s, now) {
+    const F = freshnessScore(s.first_seen, now);
+    const top = this.one(`SELECT url, publisher, domain, published_at FROM articles WHERE story_id=?
+      ORDER BY CASE quality WHEN 'OFFICIAL' THEN 0 WHEN 'ESTABLISHED' THEN 1 ELSE 2 END, published_at LIMIT 1`, s.id);
+    const move = (p) => (p && p > 0 && s.gold_at ? +(p - s.gold_at).toFixed(2) : null);
+    return {
+      id: s.id, title: s.title, first_seen: s.first_seen, last_updated: s.last_updated, category: s.category,
+      category_label: CATEGORIES[s.category]?.label || s.category, source_count: s.source_count, quality: s.quality,
+      status: s.status, analysis_by: s.analysis_by, what_happened: s.what_happened, why_gold: s.why_gold, why_usd: s.why_usd,
+      transmission: s.transmission, gold_bias: s.gold_bias, gold_conf: s.gold_conf, usd_bias: s.usd_bias, impact: s.impact,
+      confirm: s.confirm, invalidate: s.invalidate, severity: s.severity, changed: s.changed, hidden: !!s.hidden,
+      score: { R: s.r, I: s.i, F, C: s.c, priority: (s.r || 0) * (s.i || 0) * F * (s.c || 0) },
+      link: top?.url, publisher: top?.publisher || top?.domain, published_at: top?.published_at,
+      reaction: s.gold_at ? { at: s.gold_at, m15: move(s.gold_15), m60: move(s.gold_60) } : null,
+    };
+  }
+
+  news(sp, now) {
+    const where = ["hidden=0"], b = [];
+    if (sp.get("hidden") === "1") where[0] = "1=1";
+    const sev = (sp.get("sev") || "").split(",").map(Number).filter(Boolean);
+    if (sev.length) where.push(`severity IN (${sev.join(",")})`);
+    if (sp.get("cat")) { where.push("category=?"); b.push(sp.get("cat")); }
+    if (sp.get("bias")) { where.push("gold_bias=?"); b.push(sp.get("bias").toUpperCase()); }
+    if (sp.get("q")) { where.push("title LIKE ?"); b.push("%" + sp.get("q").slice(0, 80) + "%"); }
+    if (sp.get("before")) { where.push("last_updated<?"); b.push(+sp.get("before")); }
+    if (sp.get("from")) { where.push("first_seen>=?"); b.push(+sp.get("from")); }
+    if (sp.get("to")) { where.push("first_seen<?"); b.push(+sp.get("to")); }
+    const limit = Math.min(+sp.get("limit") || 30, 100);
+    const order = sp.get("sort") === "priority" ? "priority DESC, last_updated DESC" : "last_updated DESC";
+    const rows = this.q(`SELECT * FROM stories WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ${limit}`, ...b);
+    return { stories: rows.map((s) => this.storyOut(s, now)), total: this.one("SELECT COUNT(*) AS n FROM stories WHERE hidden=0").n };
+  }
+
+  story(id, now) {
+    const s = this.one("SELECT * FROM stories WHERE id=?", id);
+    if (!s) return { error: "not found" };
+    return {
+      ...this.storyOut(s, now),
+      articles: this.q("SELECT url, title, publisher, domain, quality, published_at, via FROM articles WHERE story_id=? ORDER BY published_at", id),
+      timeline: this.q("SELECT ts, kind, note FROM timeline WHERE story_id=? ORDER BY ts", id),
+      related: this.q(`SELECT id, title, gold_bias, severity, first_seen FROM stories WHERE id<>? AND category=? AND hidden=0
+        AND first_seen>? ORDER BY first_seen DESC LIMIT 5`, id, s.category, s.first_seen - 3 * DAY),
+    };
+  }
+
+  eventOut(e) {
+    const reg = lookup(e.title, e.country);
+    const move = (p) => (p && p > 0 && e.gold_at ? +(p - e.gold_at).toFixed(2) : null);
+    return { ...e, name: reg?.name || e.title, has_source: !!reg?.src, consensus: e.consensus ?? null,
+      reaction: e.gold_at ? { at: e.gold_at, m15: move(e.gold_15), m60: move(e.gold_60) } : null };
+  }
+
+  calendar(sp, now) {
+    const from = +sp.get("from") || now - DAY, to = +sp.get("to") || now + 7 * DAY;
+    return { events: this.q("SELECT * FROM events WHERE ts>=? AND ts<? ORDER BY ts", from, to).map((e) => this.eventOut(e)),
+      lastFetch: this.get("cal:last", null) };
+  }
+
+  topStories(now, n = 10) {
+    return this.q("SELECT * FROM stories WHERE hidden=0 AND first_seen>? ORDER BY severity, priority DESC LIMIT 60", now - DAY)
+      .map((s) => this.storyOut(s, now)).sort((a, b) => b.score.priority - a.score.priority || a.severity - b.severity).slice(0, n);
+  }
+
+  watchList(now) {
+    const st = this.settings();
+    const out = [];
+    for (const e of this.q("SELECT * FROM events WHERE ts>=? AND ts<? AND impact='High' ORDER BY ts LIMIT 8", now, now + DAY)) {
+      out.push({ kind: "event", ts: e.ts, text: `${e.country} ${lookup(e.title, e.country)?.name || e.title} at ${istHHMM(e.ts)} IST` +
+        ` — consensus ${e.consensus ?? e.forecast ?? "Unavailable"}, previous ${e.previous || "—"}` });
+    }
+    for (const s of this.q("SELECT id, title, gold_bias, severity, last_updated FROM stories WHERE hidden=0 AND severity<=2 AND last_updated>? ORDER BY severity, last_updated DESC LIMIT 4", now - 6 * H)) {
+      out.push({ kind: "story", id: s.id, text: `Developing (${SEV_LABEL[s.severity]}): ${s.title} — Gold ${s.gold_bias}` });
+    }
+    for (const lv of st.levels || []) {
+      const v = Number(lv.price ?? lv);
+      if (Number.isFinite(v)) out.push({ kind: "level", text: `Your level ${v.toFixed(2)}${lv.note ? " — " + lv.note : ""} (user-entered)` });
+    }
+    return out;
+  }
+
+  brief(now) {
+    const latest = this.one("SELECT ts, day FROM digests ORDER BY ts DESC LIMIT 1");
+    return {
+      now, snapshot: this.snapshotData(now),
+      calendar: this.q("SELECT * FROM events WHERE ts>=? AND ts<? ORDER BY ts", now - 12 * H, now + DAY).map((e) => this.eventOut(e)),
+      top: this.topStories(now, 8), watch: this.watchList(now), digest: latest,
+      alerts: this.q("SELECT id, ts, kind, ref, severity, title, link FROM alerts WHERE ts>? ORDER BY ts DESC LIMIT 5", now - 45 * MIN),
+    };
+  }
+
+  digestFacts(now) {
+    const snap = this.snapshotData(now);
+    const top = this.topStories(now, 8);
+    const evs = this.q("SELECT * FROM events WHERE ts>=? AND ts<? ORDER BY ts", now - 18 * H, now + DAY);
+    const L = [];
+    if (snap.gold) L.push(`Gold ${snap.gold.price}${snap.gold.chg != null ? ` (24h change ${snap.gold.chg})` : ""}`);
+    for (const k of ["dxy", "y10", "y2", "real"]) if (snap[k]) L.push(`${snap[k].label} ${snap[k].price}${snap[k].chg != null ? ` (chg ${snap[k].chg})` : ""} [${snap[k].status}]`);
+    L.push(`Risk mood: ${snap.mood.label} — ${snap.mood.why}`);
+    for (const e of evs) {
+      L.push(e.actual
+        ? `Released: ${e.title} (${e.country}) actual ${e.actual} vs consensus ${e.consensus ?? "n/a"} → ${e.verdict || ""}; Gold ${e.gold_bias || "n/a"}`
+        : `Upcoming ${istHHMM(e.ts)} IST: ${e.title} (${e.country}, ${e.impact}) consensus ${e.consensus ?? e.forecast ?? "n/a"}, previous ${e.previous || "n/a"}`);
+    }
+    for (const s of top) L.push(`Story [${SEV_LABEL[s.severity]}] ${s.title} — Gold ${s.gold_bias} (${s.gold_conf}); ${s.why_gold || ""}`);
+    return { facts: L.join("\n"), snapshot: snap, top, events: evs.map((e) => this.eventOut(e)), watch: this.watchList(now) };
+  }
+
+  saveDigest(b, now) {
+    const f = this.digestFacts(now);
+    const day = istDay(now);
+    const bull = f.top.filter((s) => s.gold_bias === "BULLISH").length, bear = f.top.filter((s) => s.gold_bias === "BEARISH").length;
+    const fallback = `Top-story balance: ${bull} Gold-bullish vs ${bear} Gold-bearish. ` +
+      (f.events.filter((e) => !e.actual && e.impact === "High").length
+        ? `Key scheduled risk: ${f.events.filter((e) => !e.actual && e.impact === "High").map((e) => `${e.title} at ${istHHMM(e.ts)} IST`).join(", ")}.`
+        : "No high-impact releases scheduled in the next 24h.");
+    const data = { generated_at: now, day, overview: b.overview || fallback, overview_by: b.overview ? b.used : "rules",
+      snapshot: f.snapshot, events: f.events, top: f.top, watch: f.watch, balance: { bull, bear } };
+    this.run("INSERT INTO digests(ts, day, data) VALUES(?,?,?)", now, day, JSON.stringify(data));
+    this.set("digest:last", day);
+    const tg = `☀️ <b>Gold & USD Morning Brief — ${day}</b>\n\n${escapeHtml(data.overview)}\n\n` +
+      (f.snapshot.gold ? `Gold ${f.snapshot.gold.price}${f.snapshot.gold.chg != null ? ` (${f.snapshot.gold.chg >= 0 ? "+" : ""}${f.snapshot.gold.chg})` : ""} · Mood: ${f.snapshot.mood.label}\n` : "") +
+      `\n<b>Top stories</b>\n` + f.top.slice(0, 5).map((s) => `• ${s.gold_bias === "BULLISH" ? "🟢" : "🔴"} ${escapeHtml(s.title)}`).join("\n") +
+      `\n\n<b>Today</b>\n` + (f.events.filter((e) => !e.actual).slice(0, 6).map((e) => `• ${istHHMM(e.ts)} ${e.country} ${escapeHtml(e.title)} (cons ${escapeHtml(e.consensus ?? e.forecast ?? "n/a")})`).join("\n") || "• No major releases") +
+      `\n\n<i>Informational, not financial advice.</i>`;
+    return { ok: true, tg, send: this.settings().telegramDigest };
+  }
+
+  digest(day) {
+    const r = day ? this.one("SELECT data FROM digests WHERE day=? ORDER BY ts DESC LIMIT 1", day)
+      : this.one("SELECT data FROM digests ORDER BY ts DESC LIMIT 1");
+    return { digest: r ? JSON.parse(r.data) : null, days: this.q("SELECT DISTINCT day FROM digests ORDER BY day DESC LIMIT 60").map((x) => x.day) };
+  }
+
+  // Did Gold move the way we said? (only where we have a reaction measurement)
+  stats() {
+    const rows = this.q("SELECT severity, gold_bias, gold_conf, gold_at, gold_15, gold_60, category FROM stories WHERE gold_at IS NOT NULL AND gold_60 IS NOT NULL AND gold_60>0");
+    const ev = this.q("SELECT impact, gold_bias, gold_at, gold_60 FROM events WHERE gold_at IS NOT NULL AND gold_60 IS NOT NULL AND gold_60>0 AND gold_bias IN ('BULLISH','BEARISH')");
+    const agg = (list, keyFn) => {
+      const m = {};
+      for (const r of list) {
+        const k = keyFn(r), mv = r.gold_60 - r.gold_at;
+        const hit = (r.gold_bias === "BULLISH" && mv > 0) || (r.gold_bias === "BEARISH" && mv < 0);
+        m[k] = m[k] || { n: 0, hits: 0, avgAbsMove: 0 };
+        m[k].n++; m[k].hits += hit ? 1 : 0; m[k].avgAbsMove += Math.abs(mv);
+      }
+      for (const k in m) { m[k].hitRate = +(m[k].hits / m[k].n * 100).toFixed(0); m[k].avgAbsMove = +(m[k].avgAbsMove / m[k].n).toFixed(2); }
+      return m;
+    };
+    return {
+      stories: { bySeverity: agg(rows, (r) => SEV_LABEL[r.severity]), byConfidence: agg(rows, (r) => r.gold_conf || "n/a"),
+        byCategory: agg(rows, (r) => CATEGORIES[r.category]?.label || r.category) },
+      events: agg(ev, (r) => r.impact), counts: {
+        stories: this.one("SELECT COUNT(*) AS n FROM stories").n, articles: this.one("SELECT COUNT(*) AS n FROM articles").n,
+        events: this.one("SELECT COUNT(*) AS n FROM events").n, digests: this.one("SELECT COUNT(*) AS n FROM digests").n },
+      note: "Hit = Gold moved in the called direction 60 minutes after the alert. Small samples are noise; judge after 30+ alerts.",
+    };
+  }
+
+  status(now) {
+    const day = istDay(now);
+    return { now, sources: this.get("sources", {}), ai: { used: this.get("ai:" + day, {}), caps: this.settings().aiDailyCap,
+      lastErrors: this.get("ai:lastErrors", null) }, calendarLast: this.get("cal:last", null),
+      pending: this.one("SELECT COUNT(*) AS n FROM stories WHERE status='pending'").n,
+      lastDigest: this.get("digest:last", null), lastTick: this.get("tick:last", null) };
+  }
+
+  saveSettings(b) {
+    const cur = this.settings();
+    const allowed = ["digestTime", "quietStart", "quietEnd", "highOnly", "speakS1", "speakS2", "speakEvents", "telegramS1",
+      "telegramS2", "telegramDigest", "categories", "levels", "extraKeywords", "feeds", "newsQueries", "gdeltQueries", "rules", "aiDailyCap"];
+    const next = { ...cur };
+    for (const k of allowed) if (b[k] !== undefined) next[k] = b[k];
+    if (next.digestTime && hhmmToMin(next.digestTime) === null) return { ok: false, error: "digestTime must be HH:MM" };
+    this.set("settings", next);
+    return { ok: true, settings: this.settings() };
+  }
+}
+
+function sessionName(now) {
+  const h = new Date(now).getUTCHours();
+  if (h >= 13 && h < 21) return "New York";
+  if (h >= 7 && h < 13) return h < 12 ? "London" : "London / New York overlap";
+  return "Asia";
+}

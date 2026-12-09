@@ -1,0 +1,19 @@
+//@version=6
+indicator("Squawk Macro Feed (DXY / yields)", overlay=true)
+
+// Add this to a TVC:DXY, TVC:US10Y or TVC:US02Y chart and create ONE alert per chart:
+// Condition: Squawk Macro Feed -> Any alert() function call, Webhook = your /webhook URL.
+// It sends the live value to the Brief's market snapshot (it is NOT spoken on the squawk).
+
+heartbeatSec  = input.int(300, "Send every (sec)", minval=60)
+webhookSecret = input.string("", "Webhook secret")
+
+varip int lastSentTime = 0
+if barstate.isrealtime and timenow - lastSentTime >= heartbeatSec * 1000
+    payload = '{"secret":"' + webhookSecret + '","symbol":"' + syminfo.ticker + '","price":' + str.tostring(close, "#.####") + ',"event":"macro"}'
+    alert(payload, alert.freq_all)
+    lastSentTime := timenow
+
+var table t = table.new(position.bottom_right, 1, 1, bgcolor=color.new(color.black, 75))
+if barstate.islast
+    table.cell(t, 0, 0, "Macro feed: " + syminfo.ticker + (lastSentTime == 0 ? " (waiting)" : " sent " + str.tostring(math.round((timenow - lastSentTime) / 1000)) + "s ago"), text_color=color.gray, text_size=size.small)

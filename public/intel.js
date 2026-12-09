@@ -1,0 +1,422 @@
+// Gold & USD intelligence panel: Brief · Calendar · News · History · Settings.
+// Everything shown here comes from /api/*. No values are invented in the browser.
+(() => {
+  "use strict";
+  const root = document.getElementById("intel");
+  if (!root) return;
+
+  // ---------- helpers ----------
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const safeUrl = (u) => (/^https?:\/\//i.test(String(u || "")) ? esc(u) : "#");
+  const TZ = "Asia/Kolkata";
+  const tIST = (ms, opt = {}) => (ms ? new Date(ms).toLocaleString("en-IN", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false, ...opt }) : "—");
+  const dIST = (ms) => new Date(ms).toLocaleDateString("en-IN", { timeZone: TZ, weekday: "short", day: "2-digit", month: "short" });
+  const ago = (ms) => { const m = Math.round((Date.now() - ms) / 60000); return m < 1 ? "just now" : m < 60 ? m + "m ago" : m < 1440 ? Math.round(m / 60) + "h ago" : Math.round(m / 1440) + "d ago"; };
+  const store = { get: (k, d) => { try { return localStorage.getItem("intel_" + k) ?? d; } catch { return d; } },
+    set: (k, v) => { try { localStorage.setItem("intel_" + k, v); } catch {} } };
+  const adminKey = () => store.get("admin", "");
+  async function api(path, opts = {}) {
+    const headers = { "Content-Type": "application/json" };
+    if (opts.admin) headers["X-Admin-Key"] = adminKey();
+    const r = await fetch(path, { method: opts.body ? "POST" : "GET", headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    return j;
+  }
+  const biasBadge = (b, conf) => {
+    if (!b) return `<span class="badge b-neu">Gold: Unavailable</span>`;
+    const cls = b === "BULLISH" ? "b-bull" : b === "BEARISH" ? "b-bear" : "b-neu";
+    const arrow = b === "BULLISH" ? "▲" : b === "BEARISH" ? "▼" : "•";
+    return `<span class="badge ${cls}" title="Directional pressure on Gold, not a guaranteed move">${arrow} GOLD ${esc(b)}${conf ? ` · ${esc(conf)} conf` : ""}</span>`;
+  };
+  const usdBadge = (b) => b ? `<span class="badge ${b === "BULLISH" ? "b-bull" : b === "BEARISH" ? "b-bear" : "b-neu"}">USD ${esc(b)}</span>` : "";
+  const sevBadge = (s) => `<span class="badge b-s${s}">${["", "S1 CRITICAL", "S2 HIGH", "S3 MEDIUM", "S4 LOW"][s] || "—"}</span>`;
+  const qualBadge = (q, n) => `<span class="badge ${q === "OFFICIAL" ? "b-off" : q === "ESTABLISHED" ? "b-est" : "b-unv"}">${q === "OFFICIAL" ? "Official" : q === "ESTABLISHED" ? "Established publisher" : "Unverified / developing"}${n ? ` · ${n} source${n > 1 ? "s" : ""}` : ""}</span>`;
+  const num = (v, dp = 2) => (v === null || v === undefined ? "—" : Number(v).toFixed(dp));
+  const signed = (v, dp = 2) => (v === null || v === undefined ? "" : `<span class="${v >= 0 ? "up" : "down"}">${v >= 0 ? "+" : ""}${Number(v).toFixed(dp)}</span>`);
+  const reaction = (r, bias) => {
+    if (!r) return "";
+    const fmt = (v) => (v === null ? "pending" : (v >= 0 ? "+$" : "−$") + Math.abs(v).toFixed(2));
+    let verdict = "";
+    if (r.m60 !== null && bias && bias !== "NEUTRAL") {
+      const hit = (bias === "BULLISH" && r.m60 > 0) || (bias === "BEARISH" && r.m60 < 0);
+      verdict = hit ? ` <span class="ok">✓ matched the ${bias.toLowerCase()} call</span>` : ` <span class="bad">✗ against the call</span>`;
+    }
+    return `<div class="react">Gold reaction from ${num(r.at)}: 15m ${fmt(r.m15)} · 60m ${fmt(r.m60)}${verdict}</div>`;
+  };
+  const DISC = `<div class="disc">Informational decision-support only — not financial advice and not a trade signal. Bias labels describe likely directional pressure, not guaranteed moves. Verified facts are linked to sources; "why" text is AI/rules interpretation. Missing data is shown as Unavailable, never estimated.</div>`;
+
+  // ---------- skeleton ----------
+  root.innerHTML = `
+    <div class="ibanner" id="ibanner"></div>
+    <div class="itabs" id="itabs">
+      ${["brief:Brief", "calendar:Calendar", "news:News", "history:History", "settings:Settings"].map((x) => {
+        const [k, l] = x.split(":"); return `<button data-tab="${k}">${l}</button>`; }).join("")}
+    </div>
+    <div id="ibody"></div>`;
+  const body = document.getElementById("ibody");
+  let tab = store.get("tab", "brief");
+  let refreshTimer = null;
+  document.getElementById("itabs").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-tab]"); if (!b) return;
+    tab = b.dataset.tab; store.set("tab", tab); render();
+  });
+
+  // ---------- live alerts from the squawk WebSocket ----------
+  window.addEventListener("squawk-msg", (ev) => {
+    const m = ev.detail || {};
+    if (m.type !== "intel_alert") return;
+    const bn = document.getElementById("ibanner");
+    bn.className = "ibanner s" + (m.severity === 1 ? 1 : 2);
+    bn.innerHTML = `${m.severity === 1 ? "🔴" : "🟠"} ${esc(m.title)}<small>${m.kind === "event" ? "Data release" : "News"} · ${tIST(m.ts)} IST · tap to open</small>`;
+    bn.onclick = () => { bn.className = "ibanner"; if (m.kind === "story") openStory(+m.ref); else { tab = "calendar"; render(); } };
+    if (tab === "brief" || tab === "news" || tab === "calendar") render(true);
+  });
+
+  async function render(quiet) {
+    document.querySelectorAll("#itabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+    clearInterval(refreshTimer);
+    if (!quiet) body.innerHTML = `<div class="empty">Loading…</div>`;
+    try {
+      if (tab === "brief") await renderBrief();
+      else if (tab === "calendar") await renderCalendar();
+      else if (tab === "news") await renderNews();
+      else if (tab === "history") await renderHistory();
+      else await renderSettings();
+    } catch (e) {
+      body.innerHTML = `<div class="empty">Could not load: ${esc(e.message)}</div>`;
+    }
+    if (tab !== "settings" && tab !== "history") refreshTimer = setInterval(() => { if (!document.hidden) render(true); }, 60000);
+  }
+
+  // ---------- story card ----------
+  function storyCard(s, open = false) {
+    const sc = s.score || {};
+    return `<div class="story sev${s.severity}" data-id="${s.id}">
+      <div class="row">${sevBadge(s.severity)} ${biasBadge(s.gold_bias, s.gold_conf)} ${usdBadge(s.usd_bias)}
+        ${s.impact ? `<span class="badge">Impact ${esc(s.impact)}</span>` : ""} ${qualBadge(s.quality, s.source_count)}
+        <span class="badge">${esc(s.category_label)}</span></div>
+      <h4><a href="${safeUrl(s.link)}" target="_blank" rel="noopener">${esc(s.title)}</a></h4>
+      <div class="meta">${esc(s.publisher || "")} · ${tIST(s.published_at || s.first_seen, { day: "2-digit", month: "short" })} IST · ${ago(s.first_seen)}
+        ${s.last_updated - s.first_seen > 60000 ? ` · updated ${ago(s.last_updated)}` : ""}
+        ${s.status === "pending" ? ` · <span class="muted">AI analysis pending (rules view)</span>` : s.analysis_by === "rules" ? ` · <span class="muted">rules-only analysis</span>` : ""}</div>
+      ${s.what_happened ? `<p><b>What happened:</b> ${esc(s.what_happened)}</p>` : ""}
+      ${s.why_gold ? `<p><b>Why it matters for Gold:</b> ${esc(s.why_gold)}</p>` : ""}
+      ${s.why_usd ? `<p><b>USD:</b> ${esc(s.why_usd)}</p>` : ""}
+      ${s.transmission ? `<p class="tx">⛓ ${esc(s.transmission)}</p>` : ""}
+      ${s.changed ? `<p class="muted" style="font-size:12px">What changed: ${esc(s.changed)}</p>` : ""}
+      ${reaction(s.reaction, s.gold_bias)}
+      <details ${open ? "open" : ""} data-story="${s.id}"><summary>Sources, timeline, confirm / invalidate · Priority ${sc.priority ?? "—"} = R${sc.R} × I${sc.I} × F${sc.F} × C${sc.C}</summary><div class="sd">Loading…</div></details>
+    </div>`;
+  }
+
+  body.addEventListener("toggle", async (e) => {
+    const d = e.target;
+    if (d.tagName !== "DETAILS" || !d.open || !d.dataset.story || d.dataset.loaded) return;
+    d.dataset.loaded = "1";
+    try {
+      const s = await api("/api/story?id=" + d.dataset.story);
+      d.querySelector(".sd").innerHTML = `
+        ${s.confirm ? `<p><b>Would confirm:</b> ${esc(s.confirm)}</p>` : ""}
+        ${s.invalidate ? `<p><b>Would invalidate:</b> ${esc(s.invalidate)}</p>` : ""}
+        <p class="muted" style="font-size:12px">Score: Relevance ${s.score.R}/5 × Impact ${s.score.I}/5 × Freshness ${s.score.F}/5 × Source confidence ${s.score.C}/5.
+          Impact = how much it could matter; confidence = how well corroborated. Analysis by ${esc(s.analysis_by || "rules")}.</p>
+        <b class="muted" style="font-size:12px">Sources (${s.articles.length})</b>
+        <ul>${s.articles.map((a) => `<li>${qualBadge(a.quality)} <a href="${safeUrl(a.url)}" target="_blank" rel="noopener">${esc(a.publisher || a.domain)}</a> — ${esc(a.title)} <span class="muted">${tIST(a.published_at, { day: "2-digit", month: "short" })}</span></li>`).join("")}</ul>
+        <b class="muted" style="font-size:12px">Timeline</b>
+        <ul>${s.timeline.map((t) => `<li><span class="muted">${tIST(t.ts, { day: "2-digit", month: "short" })}</span> ${esc(t.note)}</li>`).join("")}</ul>
+        ${s.related.length ? `<b class="muted" style="font-size:12px">Related</b><ul>${s.related.map((r) => `<li>${biasBadge(r.gold_bias)} <a href="#" data-open="${r.id}">${esc(r.title)}</a></li>`).join("")}</ul>` : ""}`;
+    } catch (err) { d.querySelector(".sd").textContent = "Could not load: " + err.message; }
+  }, true);
+  body.addEventListener("click", (e) => {
+    const a = e.target.closest("[data-open]");
+    if (a) { e.preventDefault(); openStory(+a.dataset.open); }
+  });
+  async function openStory(id) {
+    tab = "news"; store.set("tab", tab);
+    document.querySelectorAll("#itabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+    const s = await api("/api/story?id=" + id);
+    body.innerHTML = `<button class="ibtn" id="backNews">← All news</button><div style="height:10px"></div>${storyCard(s, true)}${DISC}`;
+    document.getElementById("backNews").onclick = () => render();
+    body.querySelector("details").dispatchEvent(new Event("toggle"));
+  }
+
+  // ---------- Brief ----------
+  function quoteCard(q, title, dp = 2, unit = "") {
+    if (!q) return `<div class="icard"><div class="k">${esc(title)}</div><div class="v muted">Unavailable</div><div class="m">No configured source</div></div>`;
+    return `<div class="icard"><div class="k">${esc(q.label === q.symbol ? title : q.label)}</div>
+      <div class="v">${num(q.price, dp)}${unit}</div>
+      <div class="m">${q.chg !== null ? signed(q.chg, dp) + " vs ~24h · " : ""}${esc(q.status)}</div>
+      <div class="m">${esc(q.source)} · ${tIST(q.ts, { day: "2-digit", month: "short" })} IST</div>
+      ${q.range12h ? `<div class="m">12h range ${num(q.range12h.lo)} – ${num(q.range12h.hi)}</div>` : ""}</div>`;
+  }
+  function calRows(evs, withDay) {
+    let lastDay = "";
+    return evs.map((e) => {
+      const day = dIST(e.ts);
+      const dayRow = withDay && day !== lastDay ? `<tr class="day"><td colspan="9">${esc(day)}</td></tr>` : "";
+      lastDay = day;
+      const gold = e.gold_bias ? biasBadge(e.gold_bias) : e.actual ? "" : `<span class="muted">awaiting</span>`;
+      return `${dayRow}<tr class="ev" data-ev="${esc(e.id)}">
+        <td>${tIST(e.ts)}</td><td>${esc(e.country)}</td>
+        <td><span class="imp ${esc(e.impact)}"></span>${esc(e.name)}</td>
+        <td><b>${e.actual ? esc(e.actual) : `<span class="muted">${e.ts < Date.now() ? "Unavailable" : "—"}</span>`}</b></td>
+        <td>${esc(e.consensus ?? e.forecast ?? "Unavailable")}${e.consensus ? "" : e.forecast ? ' <span class="muted" title="Not yet frozen">*</span>' : ""}</td>
+        <td class="hide-m">${esc(e.previous || "—")}${e.revised_prev ? ` <span class="muted">(rev ${esc(e.revised_prev)})</span>` : ""}</td>
+        <td class="hide-m">${e.surprise !== null && e.surprise !== undefined ? signed(e.surprise, Math.abs(e.surprise) < 10 ? 2 : 0) : ""}</td>
+        <td class="hide-m">${esc(e.verdict || "")}</td><td>${gold} ${e.usd_bias && e.usd_bias !== "MIXED" ? usdBadge(e.usd_bias) : ""}</td></tr>`;
+    }).join("");
+  }
+  const calHead = `<tr><th>IST</th><th>Ccy</th><th>Event</th><th>Actual</th><th>Consensus</th><th class="hide-m">Previous</th><th class="hide-m">Surprise</th><th class="hide-m">Read</th><th>Bias</th></tr>`;
+
+  async function renderBrief() {
+    const [b, dg] = await Promise.all([api("/api/brief"), api("/api/digest")]);
+    const s = b.snapshot, d = dg.digest;
+    body.innerHTML = `
+      ${d ? `<div class="isec">Morning brief <span>${esc(d.day)} · generated ${tIST(d.generated_at)} IST</span></div>
+        <div class="ov">${esc(d.overview)}<div class="by">Summary by ${esc(d.overview_by)} from the facts below · Top-story balance: ${d.balance.bull} Gold-bullish / ${d.balance.bear} Gold-bearish</div></div>`
+        : `<div class="ov muted">The first morning brief is generated at your digest time (Settings). Live data below updates every minute.</div>`}
+      <div class="isec">Market snapshot <span>Session: ${esc(s.session)}</span></div>
+      <div class="igrid">
+        ${quoteCard(s.gold, "Gold spot", 2)} ${quoteCard(s.dxy, "US Dollar Index", 2)} ${quoteCard(s.y10, "US 10Y", 3, "%")}
+        ${quoteCard(s.y2, "US 2Y", 3, "%")} ${quoteCard(s.real, "10Y real yield", 2, "%")}
+        <div class="icard"><div class="k">Risk mood</div><div class="v" style="font-size:16px">${esc(s.mood.label)}</div><div class="m">${esc(s.mood.why)}</div></div>
+      </div>
+      <div class="isec">Today's calendar <span>times in IST · * = consensus not yet frozen</span></div>
+      ${b.calendar.length ? `<div class="iwrap"><table class="ical">${calHead}${calRows(b.calendar, true)}</table></div>` : `<div class="empty">No tracked releases in the next 24h.</div>`}
+      <div class="isec">Top stories that matter <span>last 24h, ranked by priority</span></div>
+      ${b.top.length ? b.top.map((x) => storyCard(x)).join("") : `<div class="empty">No relevant stories yet. The pipeline checks sources every minute.</div>`}
+      <div class="isec">What to watch</div>
+      ${b.watch.length ? `<ul class="watch">${b.watch.map((w) => `<li>${w.kind === "story" ? `<a href="#" data-open="${w.id}">${esc(w.text)}</a>` : esc(w.text)}</li>`).join("")}</ul>` : `<div class="empty">Nothing flagged.</div>`}
+      ${DISC}`;
+    bindCalendarRows();
+  }
+
+  // ---------- Calendar ----------
+  let calCache = {};
+  async function renderCalendar() {
+    const now = Date.now();
+    const c = await api(`/api/calendar?from=${now - 2 * 86400e3}&to=${now + 7 * 86400e3}`);
+    calCache = Object.fromEntries(c.events.map((e) => [e.id, e]));
+    body.innerHTML = `
+      <div class="isec">Economic calendar <span>Actual vs consensus (frozen just before release) vs previous · source last fetched ${c.lastFetch ? ago(c.lastFetch) : "never"}</span></div>
+      ${c.events.length ? `<div class="iwrap"><table class="ical">${calHead}${calRows(c.events, true)}</table></div>` : `<div class="empty">Calendar not loaded yet — it refreshes every 2 hours.</div>`}
+      <p class="muted" style="font-size:12px">Tap a row for the explanation. Actuals are pulled automatically from BLS/FRED for the main US releases (needs free API keys); others can be entered in admin mode. Consensus source: ForexFactory public feed. The surprise is always actual − consensus, never actual − previous.</p>
+      ${DISC}`;
+    bindCalendarRows();
+  }
+  function bindCalendarRows() {
+    body.querySelectorAll("tr.ev").forEach((tr) => tr.addEventListener("click", async () => {
+      const next = tr.nextElementSibling;
+      if (next && next.classList.contains("det")) { next.remove(); return; }
+      let e = calCache[tr.dataset.ev];
+      if (!e) { const c = await api(`/api/calendar?from=${Date.now() - 3 * 86400e3}&to=${Date.now() + 8 * 86400e3}`); calCache = Object.fromEntries(c.events.map((x) => [x.id, x])); e = calCache[tr.dataset.ev]; }
+      if (!e) return;
+      const row = document.createElement("tr");
+      row.className = "det";
+      row.innerHTML = `<td colspan="9">
+        ${e.explain ? `<p>${esc(e.explain)}</p>` : `<p class="muted">${e.actual ? "" : e.has_source ? "Actual will be fetched from the official source at release time." : "No automatic official source for this event — enter the actual manually (admin) or it stays Unavailable."}</p>`}
+        ${e.actual_src ? `<p class="muted">Actual source: ${e.actual_url ? `<a href="${safeUrl(e.actual_url)}" target="_blank" rel="noopener">${esc(e.actual_src)}</a>` : esc(e.actual_src)} · recorded ${tIST(e.actual_at)} IST</p>` : ""}
+        ${e.snap_at ? `<p class="muted">Consensus frozen at ${tIST(e.snap_at)} IST.${e.forecast_changed ? " " + esc(e.forecast_changed) : ""}</p>` : ""}
+        ${reaction(e.reaction, e.gold_bias)}
+        ${adminKey() ? `<div class="row" style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+            <input type="text" placeholder="Actual e.g. 0.4% or 225K" data-act style="max-width:200px">
+            <button class="ibtn" data-save-act>Save actual</button>
+            <select data-mybias style="max-width:160px"><option value="">My bias before release…</option><option ${e.my_bias === "BULLISH" ? "selected" : ""}>BULLISH</option><option ${e.my_bias === "BEARISH" ? "selected" : ""}>BEARISH</option><option ${e.my_bias === "NEUTRAL" ? "selected" : ""}>NEUTRAL</option></select>
+            <input type="text" placeholder="Journal note" data-note value="${esc(e.my_note || "")}" style="max-width:260px">
+            <button class="ibtn" data-save-j>Save journal</button></div>` : e.my_bias ? `<p class="muted">My bias: ${esc(e.my_bias)} — ${esc(e.my_note || "")}</p>` : ""}
+      </td>`;
+      tr.after(row);
+      row.querySelector("[data-save-act]")?.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        try { await api("/api/actual", { admin: true, body: { id: e.id, actual: row.querySelector("[data-act]").value } }); render(); }
+        catch (err) { alertInline(row, err.message); }
+      });
+      row.querySelector("[data-save-j]")?.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        try { await api("/api/journal", { admin: true, body: { id: e.id, my_bias: row.querySelector("[data-mybias]").value, my_note: row.querySelector("[data-note]").value } }); alertInline(row, "Saved ✓"); }
+        catch (err) { alertInline(row, err.message); }
+      });
+      row.addEventListener("click", (ev) => ev.stopPropagation());
+    }));
+  }
+  const alertInline = (el, msg) => { const p = document.createElement("p"); p.className = "muted"; p.textContent = msg; el.querySelector("td").appendChild(p); };
+
+  // ---------- News ----------
+  const CATS = { fed: "Fed / rates", inflation: "Inflation", labor: "Labour", growth: "Growth", yields: "Yields", dollar: "USD",
+    geopolitics: "Geopolitics", gold: "Gold market", gold_demand: "Gold demand", banking: "Banking", fiscal: "Fiscal", trade: "Trade" };
+  const filt = { sev: store.get("f_sev", ""), cat: "", bias: "", q: "" };
+  function filterBar(extra = "") {
+    return `<div class="ifilters">
+      ${[1, 2, 3, 4].map((s) => `<button class="chip ${filt.sev.split(",").includes(String(s)) ? "on" : ""}" data-sev="${s}">S${s}</button>`).join("")}
+      <select data-f="cat"><option value="">All topics</option>${Object.entries(CATS).map(([k, v]) => `<option value="${k}" ${filt.cat === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+      <select data-f="bias"><option value="">Bullish + Bearish</option><option value="BULLISH" ${filt.bias === "BULLISH" ? "selected" : ""}>Gold Bullish</option><option value="BEARISH" ${filt.bias === "BEARISH" ? "selected" : ""}>Gold Bearish</option></select>
+      <input type="search" data-f="q" placeholder="Search headlines" value="${esc(filt.q)}">${extra}</div>`;
+  }
+  function bindFilters(rerender) {
+    body.querySelectorAll("[data-sev]").forEach((b) => b.onclick = () => {
+      const set = new Set(filt.sev.split(",").filter(Boolean));
+      set.has(b.dataset.sev) ? set.delete(b.dataset.sev) : set.add(b.dataset.sev);
+      filt.sev = [...set].sort().join(","); store.set("f_sev", filt.sev); rerender();
+    });
+    body.querySelectorAll("[data-f]").forEach((el) => el.onchange = () => { filt[el.dataset.f] = el.value; rerender(); });
+  }
+  const qs = (o) => Object.entries(o).filter(([, v]) => v !== "" && v !== null && v !== undefined).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+
+  async function renderNews() {
+    const r = await api("/api/news?" + qs({ sev: filt.sev, cat: filt.cat, bias: filt.bias, q: filt.q, limit: 30 }));
+    body.innerHTML = `<div class="isec">Live news <span>${r.total} relevant stories stored · newest first · every story carries a Gold bias</span></div>
+      ${filterBar()}<div id="nlist">${r.stories.map((s) => storyCard(s)).join("") || `<div class="empty">No stories match.</div>`}</div>
+      ${r.stories.length === 30 ? `<button class="ibtn" id="more">Load older</button>` : ""}${DISC}`;
+    bindFilters(renderNews);
+    let last = r.stories.at(-1)?.last_updated;
+    const more = document.getElementById("more");
+    if (more) more.onclick = async () => {
+      const x = await api("/api/news?" + qs({ sev: filt.sev, cat: filt.cat, bias: filt.bias, q: filt.q, limit: 30, before: last }));
+      document.getElementById("nlist").insertAdjacentHTML("beforeend", x.stories.map((s) => storyCard(s)).join(""));
+      last = x.stories.at(-1)?.last_updated;
+      if (x.stories.length < 30) more.remove();
+    };
+  }
+
+  // ---------- History ----------
+  async function renderHistory() {
+    const today = new Date().toLocaleDateString("en-CA", { timeZone: TZ });
+    const from = store.get("h_from", today), to = store.get("h_to", today);
+    const range = (d, end) => Date.parse(d + "T00:00:00+05:30") + (end ? 86400e3 : 0);
+    const [r, st, dg] = await Promise.all([
+      api("/api/news?" + qs({ sev: filt.sev, cat: filt.cat, bias: filt.bias, q: filt.q, limit: 100, from: range(from), to: range(to, true), sort: "priority" })),
+      api("/api/stats"), api("/api/digest")]);
+    const statTable = (obj, title) => {
+      const rows = Object.entries(obj || {});
+      return `<div class="icard stat"><div class="k">${title}</div>${rows.length ? `<table><tr><th></th><th>Calls</th><th>Hit rate (60m)</th><th>Avg |move|</th></tr>
+        ${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v.n}</td><td>${v.hitRate}%</td><td>$${v.avgAbsMove}</td></tr>`).join("")}</table>` : `<div class="m">No measured reactions yet.</div>`}</div>`;
+    };
+    body.innerHTML = `
+      <div class="isec">Track record <span>${esc(st.note)}</span></div>
+      <div class="igrid" style="grid-template-columns:repeat(auto-fill,minmax(260px,1fr))">
+        ${statTable(st.stories.bySeverity, "Stories by severity")}${statTable(st.stories.byConfidence, "Stories by confidence")}
+        ${statTable(st.events, "Data releases by impact")}
+        <div class="icard"><div class="k">Archive</div><div class="kv" style="margin-top:6px">
+          <span class="muted">Stories</span><span>${st.counts.stories}</span><span class="muted">Articles</span><span>${st.counts.articles}</span>
+          <span class="muted">Events</span><span>${st.counts.events}</span><span class="muted">Digests</span><span>${st.counts.digests}</span></div></div>
+      </div>
+      <div class="isec">Past morning briefs</div>
+      <div class="ifilters"><select id="dday"><option value="">Select a day…</option>${dg.days.map((d) => `<option>${d}</option>`).join("")}</select></div>
+      <div id="dview"></div>
+      <div class="isec">Story archive <span>sorted by priority</span></div>
+      ${filterBar(`<input type="date" id="hfrom" value="${from}"><input type="date" id="hto" value="${to}">`)}
+      ${r.stories.map((s) => storyCard(s)).join("") || `<div class="empty">No stories in this range.</div>`}${DISC}`;
+    bindFilters(renderHistory);
+    document.getElementById("hfrom").onchange = (e) => { store.set("h_from", e.target.value); renderHistory(); };
+    document.getElementById("hto").onchange = (e) => { store.set("h_to", e.target.value); renderHistory(); };
+    document.getElementById("dday").onchange = async (e) => {
+      if (!e.target.value) return;
+      const x = (await api("/api/digest?day=" + e.target.value)).digest;
+      document.getElementById("dview").innerHTML = x ? `<div class="ov">${esc(x.overview)}<div class="by">${tIST(x.generated_at)} IST · by ${esc(x.overview_by)}</div></div>
+        ${x.top.map((s) => storyCard(s)).join("")}` : "";
+    };
+  }
+
+  // ---------- Settings ----------
+  async function renderSettings() {
+    const [s, cfg, st] = await Promise.all([api("/api/settings"), api("/api/config"), api("/api/status")]);
+    const flag = (ok, txt, how) => `<span class="${ok ? "ok" : "bad"}">${ok ? "✓" : "✗"}</span><span>${txt}${ok ? "" : ` <span class="muted">— ${how}</span>`}</span>`;
+    const isAdmin = !!adminKey();
+    body.innerHTML = `
+      <div class="isec">Admin access</div>
+      <div class="icard"><div class="ifilters" style="margin:0"><input type="password" id="akey" placeholder="ADMIN_KEY (stored only in this browser)" value="${esc(adminKey())}" style="flex:1">
+        <button class="ibtn gold" id="asave">Save key</button></div>
+        <div class="m" style="margin-top:6px">${cfg.admin ? "Admin actions enabled on the server." : "Set an ADMIN_KEY secret in Cloudflare to enable saving settings."}</div></div>
+
+      <div class="isec">Connections (Cloudflare → Worker → Settings → Variables and Secrets)</div>
+      <div class="icard kv">
+        ${flag(cfg.ai.gemini, "Gemini AI (main analyst)", "add GEMINI_API_KEY from aistudio.google.com")}
+        ${flag(cfg.ai.groq, "Groq AI (backup)", "optional: add GROQ_API_KEY from console.groq.com")}
+        ${flag(cfg.telegram, "Telegram alerts", cfg.telegramBot ? "add TELEGRAM_CHAT_ID (use Find my chat below)" : "add TELEGRAM_BOT_TOKEN from @BotFather, then TELEGRAM_CHAT_ID")}
+        ${flag(cfg.bls, "BLS actuals (CPI, NFP, PPI…)", "add BLS_API_KEY (free, data.bls.gov/registrationEngine)")}
+        ${flag(cfg.fred, "FRED actuals + daily yields", "add FRED_API_KEY (free, fred.stlouisfed.org)")}
+        ${flag(cfg.webhookSecret, "Webhook secret", "recommended")}
+      </div>
+
+      <div class="isec">Pipeline status <span>${isAdmin ? `<button class="ibtn" id="runnow">Run now</button>` : ""}</span></div>
+      <div class="icard"><div class="kv">
+        <span class="muted">AI used today</span><span>Gemini ${st.ai.used.gemini || 0}/${st.ai.caps?.gemini ?? "—"} · Groq ${st.ai.used.groq || 0}/${st.ai.caps?.groq ?? "—"}</span>
+        <span class="muted">Waiting for AI</span><span>${st.pending} stories</span>
+        <span class="muted">Calendar</span><span>${st.calendarLast ? ago(st.calendarLast) : "never"}</span>
+        <span class="muted">Last digest</span><span>${esc(st.lastDigest || "none yet")}</span>
+        ${st.ai.lastErrors ? `<span class="muted">Last AI error</span><span class="bad">${esc(st.ai.lastErrors.errors.join(" | "))} (${ago(st.ai.lastErrors.at)})</span>` : ""}
+      </div>
+      <div class="iwrap"><table class="ical" style="margin-top:8px"><tr><th>Source</th><th>Status</th><th>Last OK</th><th>Note</th></tr>
+        ${Object.values(st.sources).map((x) => `<tr><td>${esc(x.name)}</td><td class="${x.ok ? "ok" : "bad"}">${x.ok ? "OK" : "Error"}</td><td>${x.lastOk ? ago(x.lastOk) : "never"}</td><td class="muted">${esc(x.error || (x.count !== undefined ? x.count + " new" : ""))}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">No runs yet — the schedule runs every minute after deploy.</td></tr>`}
+      </table></div><pre id="runlog" class="muted" style="white-space:pre-wrap;font-size:11px"></pre></div>
+
+      <div class="isec">Alerts & digest</div>
+      <div class="icard iform">
+        <div class="two"><div><label>Morning digest time (IST)</label><input type="text" id="s_digest" value="${esc(s.digestTime)}"></div>
+          <div><label>Quiet hours (IST) — S1 still speaks</label><div class="two"><input type="text" id="s_qs" placeholder="23:00" value="${esc(s.quietStart)}"><input type="text" id="s_qe" placeholder="06:30" value="${esc(s.quietEnd)}"></div></div></div>
+        <label>Alert behaviour</label>
+        <div class="checks">
+          ${[["highOnly", "S1 (critical) alerts only"], ["speakS1", "Speak S1 on squawk"], ["speakS2", "Speak S2 on squawk"], ["speakEvents", "Speak data releases"],
+            ["telegramS1", "Telegram S1"], ["telegramS2", "Telegram S2"], ["telegramDigest", "Telegram morning digest"]]
+            .map(([k, l]) => `<label><input type="checkbox" data-b="${k}" ${s[k] ? "checked" : ""}> ${l}</label>`).join("")}
+        </div>
+        <label>Topics to alert on</label>
+        <div class="checks">${Object.entries(CATS).map(([k, l]) => `<label><input type="checkbox" data-cat="${k}" ${s.categories[k] !== false ? "checked" : ""}> ${l}</label>`).join("")}</div>
+        <label>Key levels to watch (one per line: price, note) — shown only because you entered them</label>
+        <textarea id="s_levels">${esc((s.levels || []).map((l) => `${l.price ?? l}${l.note ? ", " + l.note : ""}`).join("\n"))}</textarea>
+        ${cfg.telegramBot ? `<button class="ibtn" id="tgfind" style="margin-top:10px">Find my Telegram chat ID</button><div id="tgout" class="m"></div>` : ""}
+      </div>
+
+      <div class="isec">Rules (explainable, editable)</div>
+      <div class="icard iform">
+        <label>Phrases that push Gold BULLISH (comma-separated)</label><textarea id="r_bull">${esc(s.rules.bullish.join(", "))}</textarea>
+        <label>Phrases that push Gold BEARISH</label><textarea id="r_bear">${esc(s.rules.bearish.join(", "))}</textarea>
+        <label>Noise filter — phrases that mean "not about markets"</label><textarea id="r_neg">${esc(s.rules.negative.join(", "))}</textarea>
+        <label>Default Gold lean per topic when wording is unclear (always shown as Low confidence)</label><textarea id="r_def">${esc(JSON.stringify(s.rules.categoryDefault, null, 1))}</textarea>
+        <label>Extra relevance keywords</label><textarea id="s_kw" style="min-height:50px">${esc((s.extraKeywords || []).join(", "))}</textarea>
+      </div>
+
+      <div class="isec">Sources</div>
+      <div class="icard iform">
+        <label>Google News searches (one per line)</label><textarea id="s_nq">${esc(s.newsQueries.join("\n"))}</textarea>
+        <label>GDELT global searches (one per line)</label><textarea id="s_gq">${esc(s.gdeltQueries.join("\n"))}</textarea>
+        <label>RSS feeds (JSON: name, url, every = minutes)</label><textarea id="s_feeds">${esc(JSON.stringify(s.feeds, null, 1))}</textarea>
+        <label>AI daily call caps (JSON)</label><textarea id="s_caps" style="min-height:50px">${esc(JSON.stringify(s.aiDailyCap))}</textarea>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:12px"><button class="ibtn gold" id="ssave" ${isAdmin ? "" : "disabled"}>Save settings</button><span id="smsg" class="muted"></span></div>
+      ${DISC}`;
+
+    document.getElementById("asave").onclick = () => { store.set("admin", document.getElementById("akey").value.trim()); renderSettings(); };
+    document.getElementById("runnow")?.addEventListener("click", async () => {
+      const out = document.getElementById("runlog"); out.textContent = "Running…";
+      try { out.textContent = (await api("/api/run", { admin: true })).log.join("\n"); } catch (e) { out.textContent = e.message; }
+    });
+    document.getElementById("tgfind")?.addEventListener("click", async () => {
+      const out = document.getElementById("tgout");
+      try { const r = await api("/api/telegram/chats", { admin: true });
+        out.innerHTML = r.chats.length ? r.chats.map((c) => `Chat <b>${esc(c.id)}</b> — ${esc(c.name)} (${esc(c.type)})`).join("<br>") + "<br>Copy the number into TELEGRAM_CHAT_ID." : esc(r.hint);
+      } catch (e) { out.textContent = e.message; }
+    });
+    document.getElementById("ssave").onclick = async () => {
+      const msg = document.getElementById("smsg");
+      try {
+        const list = (id, sep = ",") => document.getElementById(id).value.split(sep === "," ? /,/ : /\n/).map((x) => x.trim()).filter(Boolean);
+        const payload = {
+          digestTime: document.getElementById("s_digest").value.trim(), quietStart: document.getElementById("s_qs").value.trim(),
+          quietEnd: document.getElementById("s_qe").value.trim(),
+          categories: Object.fromEntries([...body.querySelectorAll("[data-cat]")].map((c) => [c.dataset.cat, c.checked])),
+          levels: list("s_levels", "\n").map((l) => { const [p, ...n] = l.split(","); return { price: parseFloat(p), note: n.join(",").trim() }; }).filter((l) => Number.isFinite(l.price)),
+          extraKeywords: list("s_kw"), newsQueries: list("s_nq", "\n"), gdeltQueries: list("s_gq", "\n"),
+          feeds: JSON.parse(document.getElementById("s_feeds").value), aiDailyCap: JSON.parse(document.getElementById("s_caps").value),
+          rules: { bullish: list("r_bull"), bearish: list("r_bear"), negative: list("r_neg"), categoryDefault: JSON.parse(document.getElementById("r_def").value) },
+        };
+        body.querySelectorAll("[data-b]").forEach((c) => (payload[c.dataset.b] = c.checked));
+        const r = await api("/api/settings", { admin: true, body: payload });
+        msg.textContent = r.ok ? "Saved ✓" : r.error;
+      } catch (e) { msg.textContent = "Not saved: " + e.message; }
+    };
+  }
+
+  render();
+})();
