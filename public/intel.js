@@ -17,7 +17,7 @@
   const adminKey = () => store.get("admin", "");
   async function api(path, opts = {}) {
     const headers = { "Content-Type": "application/json" };
-    if (opts.admin) headers["X-Admin-Key"] = adminKey();
+    if (adminKey()) headers["X-Admin-Key"] = adminKey();
     const r = await fetch(path, { method: opts.body ? "POST" : "GET", headers, body: opts.body ? JSON.stringify(opts.body) : undefined });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
@@ -49,13 +49,23 @@
   // ---------- skeleton ----------
   root.innerHTML = `
     <div class="ibanner" id="ibanner"></div>
-    <div class="itabs" id="itabs">
-      ${["brief:Brief", "calendar:Calendar", "news:News", "history:History", "settings:Settings"].map((x) => {
-        const [k, l] = x.split(":"); return `<button data-tab="${k}">${l}</button>`; }).join("")}
-    </div>
+    <div class="itabs" id="itabs"></div>
     <div id="ibody"></div>`;
   const body = document.getElementById("ibody");
   let tab = store.get("tab", "brief");
+  let isAdmin = false;
+  const wantsAdmin = () => /#admin\b/.test(location.hash);
+  function drawTabs() {
+    const tabs = ["brief:Brief", "calendar:Calendar", "news:News", "history:History"];
+    if (isAdmin || wantsAdmin()) tabs.push("settings:Settings");
+    if (tab === "settings" && !(isAdmin || wantsAdmin())) tab = "brief";
+    document.getElementById("itabs").innerHTML = tabs.map((x) => { const [k, l] = x.split(":"); return `<button data-tab="${k}">${l}</button>`; }).join("");
+  }
+  async function verifyAdmin() {
+    if (!adminKey()) return false;
+    try { await api("/api/config"); return true; } catch { store.set("admin", ""); return false; }
+  }
+  window.addEventListener("hashchange", () => { if (wantsAdmin()) { tab = "settings"; drawTabs(); render(); } });
   let refreshTimer = null;
   document.getElementById("itabs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-tab]"); if (!b) return;
@@ -219,7 +229,7 @@
         ${e.actual_src ? `<p class="muted">Actual source: ${e.actual_url ? `<a href="${safeUrl(e.actual_url)}" target="_blank" rel="noopener">${esc(e.actual_src)}</a>` : esc(e.actual_src)} · recorded ${tIST(e.actual_at)} IST</p>` : ""}
         ${e.snap_at ? `<p class="muted">Consensus frozen at ${tIST(e.snap_at)} IST.${e.forecast_changed ? " " + esc(e.forecast_changed) : ""}</p>` : ""}
         ${reaction(e.reaction, e.gold_bias)}
-        ${adminKey() ? `<div class="row" style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+        ${isAdmin ? `<div class="row" style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
             <input type="text" placeholder="Actual e.g. 0.4% or 225K" data-act style="max-width:200px">
             <button class="ibtn" data-save-act>Save actual</button>
             <select data-mybias style="max-width:160px"><option value="">My bias before release…</option><option ${e.my_bias === "BULLISH" ? "selected" : ""}>BULLISH</option><option ${e.my_bias === "BEARISH" ? "selected" : ""}>BEARISH</option><option ${e.my_bias === "NEUTRAL" ? "selected" : ""}>NEUTRAL</option></select>
@@ -319,15 +329,27 @@
   }
 
   // ---------- Settings ----------
+  function renderSignIn(msg) {
+    body.innerHTML = `<div class="isec">Admin sign-in</div>
+      <div class="icard"><div class="ifilters" style="margin:0"><input type="password" id="akey" placeholder="ADMIN_KEY" style="flex:1">
+        <button class="ibtn gold" id="asave">Unlock</button></div>
+        <div class="m" style="margin-top:6px">${esc(msg || "Settings are visible only to the owner. The key is stored only in this browser.")}</div></div>`;
+    const go = async () => {
+      store.set("admin", document.getElementById("akey").value.trim());
+      isAdmin = await verifyAdmin();
+      if (isAdmin) { history.replaceState(null, "", location.pathname); drawTabs(); render(); }
+      else renderSignIn("Wrong key — try again.");
+    };
+    document.getElementById("asave").onclick = go;
+    document.getElementById("akey").onkeydown = (e) => { if (e.key === "Enter") go(); };
+  }
+
   async function renderSettings() {
+    if (!isAdmin) { renderSignIn(); return; }
     const [s, cfg, st] = await Promise.all([api("/api/settings"), api("/api/config"), api("/api/status")]);
     const flag = (ok, txt, how) => `<span class="${ok ? "ok" : "bad"}">${ok ? "✓" : "✗"}</span><span>${txt}${ok ? "" : ` <span class="muted">— ${how}</span>`}</span>`;
-    const isAdmin = !!adminKey();
     body.innerHTML = `
-      <div class="isec">Admin access</div>
-      <div class="icard"><div class="ifilters" style="margin:0"><input type="password" id="akey" placeholder="ADMIN_KEY (stored only in this browser)" value="${esc(adminKey())}" style="flex:1">
-        <button class="ibtn gold" id="asave">Save key</button></div>
-        <div class="m" style="margin-top:6px">${cfg.admin ? "Admin actions enabled on the server." : "Set an ADMIN_KEY secret in Cloudflare to enable saving settings."}</div></div>
+      <div class="isec">Admin <span><button class="ibtn" id="alock">Sign out on this browser</button></span></div>
 
       <div class="isec">Connections (Cloudflare → Worker → Settings → Variables and Secrets)</div>
       <div class="icard kv">
@@ -388,7 +410,7 @@
       <div style="display:flex;gap:8px;margin-top:12px"><button class="ibtn gold" id="ssave" ${isAdmin ? "" : "disabled"}>Save settings</button><span id="smsg" class="muted"></span></div>
       ${DISC}`;
 
-    document.getElementById("asave").onclick = () => { store.set("admin", document.getElementById("akey").value.trim()); renderSettings(); };
+    document.getElementById("alock").onclick = () => { store.set("admin", ""); isAdmin = false; tab = "brief"; store.set("tab", tab); drawTabs(); render(); };
     document.getElementById("runnow")?.addEventListener("click", async () => {
       const out = document.getElementById("runlog"); out.textContent = "Running…";
       try { out.textContent = (await api("/api/run", { admin: true })).log.join("\n"); } catch (e) { out.textContent = e.message; }
@@ -425,5 +447,51 @@
     };
   }
 
-  render();
+  // ---------- Side rails: top news (left) and Gold drivers (right) ----------
+  const railL = document.getElementById("railL"), railR = document.getElementById("railR");
+  const EFFECT = { SUPPORTIVE: ["▲", "Supportive", "f-sup"], HEADWIND: ["▼", "Headwind", "f-head"], NEUTRAL: ["•", "Neutral", "f-neu"], UNAVAILABLE: ["?", "Unavailable", "f-na"] };
+  function countdown(ts) { const m = Math.max(0, Math.round((ts - Date.now()) / 60000)); return m < 60 ? `in ${m}m` : `in ${Math.floor(m / 60)}h ${m % 60}m`; }
+  async function renderRails() {
+    if (!railL && !railR) return;
+    let d;
+    try { d = await api("/api/rails"); } catch { return; }
+    if (railL) railL.innerHTML = `
+      <div class="rhead">Most important now <span>last 24h · ranked</span></div>
+      ${d.top.length ? d.top.map((s) => `
+        <a class="rnews sev${s.severity}" href="#" data-open="${s.id}">
+          <div class="rtop">${s.gold_bias === "BULLISH" ? `<span class="rb up">▲ GOLD BULLISH</span>` : `<span class="rb down">▼ GOLD BEARISH</span>`}
+            <span class="rconf">${esc((s.gold_conf || "").toLowerCase())} conf</span><span class="rsev">S${s.severity}</span></div>
+          <div class="rtitle">${esc(s.title)}</div>
+          ${s.why_gold ? `<div class="rwhy">${esc(s.why_gold)}</div>` : ""}
+          <div class="rmeta">${esc(s.publisher || "")} · ${ago(s.first_seen)}${s.source_count > 1 ? ` · ${s.source_count} sources` : ""}</div>
+        </a>`).join("") : `<div class="empty">No relevant stories in the last 24h yet.</div>`}`;
+    if (railR) {
+      const f = d.factors, c = f.counts;
+      railR.innerHTML = `
+        <div class="rhead">What's moving Gold <span>live drivers</span></div>
+        <div class="fbal"><span class="up">▲ ${c.SUPPORTIVE} supportive</span><span class="down">▼ ${c.HEADWIND} headwinds</span><span class="muted">• ${c.NEUTRAL} neutral</span></div>
+        <div class="fnote">Factor balance from stored data — context, not a forecast or signal.</div>
+        ${f.next ? `<div class="fnext"><div class="k">Next high-impact release</div><b>${esc(f.next.name)}</b><div>${tIST(f.next.ts, { day: "2-digit", month: "short" })} IST · ${countdown(f.next.ts)}</div>
+          <div class="muted">Consensus ${esc(f.next.consensus ?? "Unavailable")} · previous ${esc(f.next.previous || "—")}</div></div>` : ""}
+        ${f.list.map((x) => { const [ic, lab, cls] = EFFECT[x.effect];
+          return `<div class="fac ${cls}"><div class="frow"><span class="fname">${esc(x.name)}</span><span class="feff">${ic} ${lab}</span></div>
+            <div class="fread">${esc(x.reading)}</div><div class="fwhy">${esc(x.why)}</div><div class="fsrc">${esc(x.source)}</div></div>`; }).join("")}`;
+    }
+  }
+  [railL, railR].forEach((r) => r && r.addEventListener("click", (e) => {
+    const a = e.target.closest("[data-open]");
+    if (!a) return;
+    e.preventDefault();
+    openStory(+a.dataset.open).then(() => root.scrollIntoView({ behavior: "smooth", block: "start" }));
+  }));
+  window.addEventListener("squawk-msg", (ev) => { if (ev.detail?.type === "intel_alert") renderRails(); });
+  setInterval(() => { if (!document.hidden) renderRails(); }, 60000);
+
+  (async () => {
+    isAdmin = await verifyAdmin();
+    if (wantsAdmin()) tab = "settings";
+    drawTabs();
+    render();
+    renderRails();
+  })();
 })();

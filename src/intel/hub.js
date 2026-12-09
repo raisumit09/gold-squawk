@@ -120,6 +120,7 @@ export class IntelHub extends DurableObject {
         case "/internal/digest/save": return json(this.saveDigest(body, now));
         // public API
         case "/api/brief": return json(this.brief(now));
+        case "/api/rails": return json({ now, top: this.topStories(now, 12), factors: this.factors(now) });
         case "/api/news": return json(this.news(url.searchParams, now));
         case "/api/story": return json(this.story(+url.searchParams.get("id"), now));
         case "/api/calendar": return json(this.calendar(url.searchParams, now));
@@ -568,6 +569,77 @@ export class IntelHub extends DurableObject {
       if (Number.isFinite(v)) out.push({ kind: "level", text: `Your level ${v.toFixed(2)}${lv.note ? " — " + lv.note : ""} (user-entered)` });
     }
     return out;
+  }
+
+  // ---------- What is moving Gold right now (right-hand panel) ----------
+  // Each factor: reading from stored data only, effect on Gold (SUPPORTIVE / HEADWIND / NEUTRAL / UNAVAILABLE), why, source.
+  factors(now) {
+    const out = [];
+    const snap = this.snapshotData(now);
+    const fmtAgo = (ts) => { const m = Math.round((now - ts) / 60000); return m < 60 ? m + "m ago" : m < 2880 ? Math.round(m / 60) + "h ago" : Math.round(m / 1440) + "d ago"; };
+    const quoteFactor = (key, name, q, upIsBad, unit, why) => {
+      if (!q || q.chg === null || q.chg === undefined) {
+        out.push({ key, name, effect: "UNAVAILABLE", reading: q ? `${q.price}${unit}` : "Unavailable", why: "Needs two readings to see the direction.", source: q?.source || "—" });
+        return;
+      }
+      const flat = Math.abs(q.chg) < (unit === "%" ? 0.01 : 0.05);
+      const effect = flat ? "NEUTRAL" : (q.chg > 0) === upIsBad ? "HEADWIND" : "SUPPORTIVE";
+      out.push({ key, name, effect, reading: `${q.price}${unit} (${q.chg >= 0 ? "+" : ""}${q.chg} ${q.vs || ""})`,
+        why: flat ? "Little change — no clear pressure." : why[q.chg > 0 ? 0 : 1], source: `${q.source} · ${q.status}`, ts: q.ts });
+    };
+    quoteFactor("real", "Real yields (10Y TIPS)", snap.real, true, "%", ["Higher real yields raise the cost of holding non-yielding Gold.", "Falling real yields lower the cost of holding Gold."]);
+    quoteFactor("y10", "US 10Y Treasury yield", snap.y10, true, "%", ["Rising yields compete with Gold for capital.", "Falling yields make Gold relatively more attractive."]);
+    quoteFactor("usd", "US Dollar (DXY)", snap.dxy, true, "", ["A stronger dollar makes Gold dearer for non-USD buyers.", "A weaker dollar supports dollar-priced Gold."]);
+
+    // Released data: latest inflation and labour prints with a verdict
+    const evFactor = (key, name, re, fallbackCats) => {
+      const matches = this.q("SELECT * FROM events WHERE actual IS NOT NULL AND country='USD' AND ts>? ORDER BY ts DESC LIMIT 30", now - 35 * DAY)
+        .filter((e) => re.test(lookup(e.title, e.country)?.name || e.title));
+      // Releases that land together (CPI + Core CPI): the one that surprised most wins.
+      const sameTime = matches.filter((e) => matches[0] && e.ts === matches[0].ts);
+      const ev = sameTime.sort((x, y) => ((y.gold_bias && y.gold_bias !== "NEUTRAL") - (x.gold_bias && x.gold_bias !== "NEUTRAL")) ||
+        Math.abs(y.surprise_pct ?? y.surprise ?? 0) - Math.abs(x.surprise_pct ?? x.surprise ?? 0))[0];
+      if (ev && ev.gold_bias && ev.gold_bias !== "NEUTRAL") {
+        out.push({ key, name, effect: ev.gold_bias === "BULLISH" ? "SUPPORTIVE" : "HEADWIND",
+          reading: `${lookup(ev.title, ev.country)?.name || ev.title}: ${ev.actual} vs ${ev.consensus ?? "n/a"} (${ev.verdict})`,
+          why: ev.gold_bias === "BULLISH" ? "Surprise points to a more dovish Fed path." : "Surprise points to a more hawkish Fed path.",
+          source: `${ev.actual_src || "official"} · ${fmtAgo(ev.ts)}`, ts: ev.ts });
+        return;
+      }
+      if (ev) {
+        out.push({ key, name, effect: "NEUTRAL", reading: `${lookup(ev.title, ev.country)?.name || ev.title}: ${ev.actual} (${ev.verdict || "no consensus"})`,
+          why: "Latest print was in line — no fresh pressure.", source: `${ev.actual_src || "official"} · ${fmtAgo(ev.ts)}`, ts: ev.ts });
+        return;
+      }
+      storyFactor(key, name, fallbackCats, "No recent official release recorded; reading from news flow.");
+    };
+    const storyFactor = (key, name, cats, note) => {
+      const rows = this.q(`SELECT gold_bias, severity, title, first_seen FROM stories WHERE hidden=0 AND first_seen>? AND category IN (${cats.map(() => "?").join(",")})`,
+        now - DAY, ...cats);
+      if (!rows.length) { out.push({ key, name, effect: "NEUTRAL", reading: "No relevant stories in 24h", why: note || "Quiet — no pressure from this driver.", source: "News pipeline" }); return; }
+      const w = (s) => (s === 1 ? 3 : s === 2 ? 2 : 1);
+      let bull = 0, bear = 0;
+      for (const r of rows) (r.gold_bias === "BULLISH" ? (bull += w(r.severity)) : (bear += w(r.severity)));
+      const effect = bull === bear ? "NEUTRAL" : bull > bear ? "SUPPORTIVE" : "HEADWIND";
+      const nb = rows.filter((r) => r.gold_bias === "BULLISH").length;
+      const top = rows.sort((a, b) => a.severity - b.severity || b.first_seen - a.first_seen)[0];
+      out.push({ key, name, effect, reading: `${rows.length} stories · ${nb} bullish / ${rows.length - nb} bearish`,
+        why: `Lead story: ${top.title}`, source: "News flow, weighted by severity · 24h" });
+    };
+    storyFactor("fed", "Fed policy expectations", ["fed"]);
+    evFactor("inflation", "Inflation data", /CPI|PCE|PPI/i, ["inflation"]);
+    evFactor("labour", "Labour market data", /Payroll|Claims|Unemployment|Earnings|JOLTS|ADP/i, ["labor"]);
+    storyFactor("geo", "Geopolitics & trade risk", ["geopolitics", "trade"]);
+    storyFactor("demand", "Central-bank & ETF demand", ["gold_demand", "gold"]);
+    storyFactor("stress", "Financial stress", ["banking", "fiscal"]);
+    const mood = snap.mood;
+    out.push({ key: "mood", name: "Risk mood", effect: mood.label === "Risk-off" ? "SUPPORTIVE" : mood.label.startsWith("Risk-on") ? "HEADWIND" : mood.label === "Unavailable" ? "UNAVAILABLE" : "NEUTRAL",
+      reading: mood.label, why: mood.why, source: "Gold vs US10Y moves" });
+    const next = this.one("SELECT * FROM events WHERE ts>? AND country='USD' AND impact='High' ORDER BY ts LIMIT 1", now);
+    const counts = { SUPPORTIVE: 0, HEADWIND: 0, NEUTRAL: 0, UNAVAILABLE: 0 };
+    for (const f of out) counts[f.effect]++;
+    return { list: out, counts,
+      next: next ? { name: lookup(next.title, next.country)?.name || next.title, ts: next.ts, consensus: next.consensus ?? next.forecast ?? null, previous: next.previous } : null };
   }
 
   brief(now) {

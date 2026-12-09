@@ -37,9 +37,10 @@ export default {
     if (path.startsWith("/internal/")) return json({ error: "not found" }, 404);
 
     if (path.startsWith("/api/")) {
-      const isWrite = request.method === "POST";
-      const adminPaths = ["/api/settings", "/api/actual", "/api/journal", "/api/telegram/chats", "/api/run", "/api/telegram/test"];
-      if ((isWrite || ["/api/telegram/chats", "/api/run", "/api/telegram/test"].includes(path)) && adminPaths.includes(path)) {
+      // Admin-only for every method: settings, status, config, manual data, Telegram tools.
+      const adminPaths = ["/api/settings", "/api/status", "/api/config", "/api/actual", "/api/journal",
+        "/api/telegram/chats", "/api/run", "/api/telegram/test"];
+      if (adminPaths.includes(path)) {
         if (!env.ADMIN_KEY) return json({ error: "Set the ADMIN_KEY secret in Cloudflare to enable admin actions." }, 403);
         if (request.headers.get("X-Admin-Key") !== env.ADMIN_KEY) return json({ error: "Wrong admin key" }, 401);
       }
@@ -71,6 +72,10 @@ export default {
       return env.HUB.get(env.HUB.idFromName("main")).fetch(new Request(request.url, { method: "POST", body: text, headers: request.headers }));
     }
 
+    // Simulated prices are for the owner only (prevents anyone pushing fake ticks to listeners).
+    if (path === "/simulate" && env.ADMIN_KEY && request.headers.get("X-Admin-Key") !== env.ADMIN_KEY) {
+      return json({ error: "admin only" }, 401);
+    }
     const stub = env.HUB.get(env.HUB.idFromName("main"));
     return stub.fetch(request);
   },
