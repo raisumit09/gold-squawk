@@ -150,6 +150,19 @@ export function rulesDirection(title, desc, category, rules = DEFAULT_RULES) {
   return { gold_bias: gold, gold_conf: conf, usd_bias: usd, why };
 }
 
+// Headlines that usually move Gold/USD a lot. Used when AI has not (yet) rated impact.
+export const HIGH_IMPACT = ["rate decision", "cuts interest rates", "raises interest rates", "holds rates", "holds interest rates",
+  "keeps rates", "leaves rates unchanged", "rates unchanged", "fomc statement", "fed decision", "cuts rates", "raises rates", "hikes rates",
+  "rate cut", "rate hike", "emergency", "intervention", "invasion", "declares war", "nuclear", "missile strike", "airstrike",
+  "bank failure", "bank collapse", "bank run", "defaults on", "downgrade", "shutdown", "nonfarm payrolls", "jobs report",
+  "cpi ", "consumer price index", "inflation data", "pce", "dot plot", "powell says", "powell signals", "record high",
+  "all-time high", "plunge", "plunges", "surges", "soars", "crash", "sanctions on", "tariffs on", "ceasefire", "escalat"];
+export function rulesImpact(title, desc, category) {
+  const t = " " + (String(title || "") + " " + String(desc || "")).toLowerCase() + " ";
+  if (count(phraseRe(HIGH_IMPACT), t) > 0) return "HIGH";
+  return CATEGORIES[category]?.tier === 1 ? "MEDIUM" : "LOW";
+}
+
 // ---------------- scoring ----------------
 export function impactScore(impact, category, official) {
   let i = impact === "HIGH" ? 5 : impact === "MEDIUM" ? 3 : impact === "LOW" ? 1

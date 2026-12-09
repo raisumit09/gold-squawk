@@ -4,7 +4,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import {
-  DEFAULT_RULES, CATEGORIES, SEV_LABEL, classify, rulesDirection, sourceQuality,
+  DEFAULT_RULES, CATEGORIES, SEV_LABEL, classify, rulesDirection, sourceQuality, rulesImpact,
   impactScore, confidenceScore, freshnessScore, severityOf,
 } from "./rules.js";
 import { assess, lookup, spokenEvent, fmtValue } from "./calendar.js";
@@ -158,12 +158,13 @@ export class IntelHub extends DurableObject {
       settings: { feeds: s.feeds, newsQueries: s.newsQueries, gdeltQueries: s.gdeltQueries },
       pending, budget, calendarDue: now - calLast > 2 * H, snapshot: snap, poll, digestDue,
       macroDue: now - this.get("macro:last", 0) > 2 * H,
+      gdeltPauseUntil: this.get("gdelt:pauseUntil", 0),
     };
   }
 
   maintenance(now) {
     // 1) finalize stories that AI could not score in time -> rules-only analysis
-    for (const st of this.q("SELECT id FROM stories WHERE status='pending' AND (first_seen<? OR attempts>=3)", now - 15 * MIN)) {
+    for (const st of this.q("SELECT id FROM stories WHERE status='pending' AND (first_seen<? OR attempts>=2)", now - 8 * MIN)) {
       this.run("UPDATE stories SET status='rules', analysis_by='rules' WHERE id=?", st.id);
       this.addTimeline(st.id, now, "analysis", "AI unavailable in time — rules-only analysis");
       this.rescore(st.id, now);
@@ -188,10 +189,11 @@ export class IntelHub extends DurableObject {
   pendingForAI() {
     return this.q(`SELECT id, title, snippet AS desc, quality, source_count,
         (SELECT publisher FROM articles a WHERE a.story_id=s.id ORDER BY published_at LIMIT 1) AS publisher
-      FROM stories s WHERE status='pending' AND hidden=0 ORDER BY r DESC, first_seen DESC LIMIT 12`);
+      FROM stories s WHERE status='pending' AND hidden=0 ORDER BY r DESC, first_seen DESC LIMIT 6`);
   }
 
   sourceStatus(b, now) {
+    if (b.key === "gdelt:pause") { this.set("gdelt:pauseUntil", now + (b.pauseMin || 60) * MIN); return; }
     const st = this.get("sources", {});
     const prev = st[b.key] || {};
     st[b.key] = { name: b.name || b.key, ok: !!b.ok, at: now, count: b.count ?? prev.count ?? 0,
@@ -202,6 +204,7 @@ export class IntelHub extends DurableObject {
   // ---------------- ingestion: filter -> dedupe -> cluster ----------------
   ingest(items, now) {
     const rules = this.rules();
+    const aiOn = !!(this.env.GEMINI_API_KEY || this.env.GROQ_API_KEY);
     let added = 0, merged = 0, skipped = 0;
     const recent = this.q("SELECT id, tokens FROM stories WHERE last_updated>?", now - 36 * H)
       .map((r) => ({ id: r.id, tok: JSON.parse(r.tokens || "[]") }));
@@ -231,14 +234,15 @@ export class IntelHub extends DurableObject {
         const dir = rulesDirection(it.title, it.desc, cls.category, rules);
         const official = quality === "OFFICIAL" ? 1 : 0;
         const row = this.one(`INSERT INTO stories(title, snippet, first_seen, last_updated, category, tokens, source_count, quality,
-            official, status, gold_bias, gold_conf, usd_bias, why_gold, r, analysis_by)
-          VALUES(?,?,?,?,?,?,1,?,?,'pending',?,?,?,?,?,'rules') RETURNING id`,
+            official, status, gold_bias, gold_conf, usd_bias, why_gold, r, analysis_by, impact)
+          VALUES(?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,'rules',?) RETURNING id`,
           it.title, String(it.desc || "").slice(0, 400), pub, now, cls.category, JSON.stringify(tok), quality, official,
-          dir.gold_bias, dir.gold_conf, dir.usd_bias, dir.why, cls.R);
+          aiOn ? "pending" : "rules", dir.gold_bias, dir.gold_conf, dir.usd_bias, dir.why, cls.R, rulesImpact(it.title, it.desc, cls.category));
         this.run(`INSERT OR IGNORE INTO articles(story_id,url,url_key,title,publisher,domain,quality,published_at,fetched_at,via)
           VALUES(?,?,?,?,?,?,?,?,?,?)`, row.id, it.url, key, it.title, it.publisher, it.domain, quality, pub, now, it.via);
         this.addTimeline(row.id, now, "new", `First seen via ${it.publisher || it.domain || it.via}`);
         this.rescore(row.id, now, { silent: true });
+        if (!aiOn) this.maybeAlertStory(row.id, now);
         recent.push({ id: row.id, tok });
         added++;
       }

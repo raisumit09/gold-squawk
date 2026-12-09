@@ -66,14 +66,15 @@ export function validate(raw, ids) {
 
 async function callGemini(env, system, user) {
   const model = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
-  const r = await xfetch(env, `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${env.GEMINI_API_KEY}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, timeout: 45000,
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: system }] },
-      contents: [{ role: "user", parts: [{ text: user }] }],
-      generationConfig: { responseMimeType: "application/json", temperature: 0.2 },
-    }),
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${env.GEMINI_API_KEY}`;
+  const base = { responseMimeType: "application/json", temperature: 0.2, maxOutputTokens: 4096 };
+  const send = (gen) => xfetch(env, url, {
+    method: "POST", headers: { "Content-Type": "application/json" }, timeout: 55000,
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: user }] }], generationConfig: gen }),
   }, "gemini");
+  // Ask for minimal "thinking" so replies come back in seconds, not minutes.
+  let r = await send({ ...base, thinkingConfig: /gemini-2/.test(model) ? { thinkingBudget: 0 } : { thinkingLevel: "low" } });
+  if (r.status === 400) r = await send(base);   // model doesn't support that setting: retry plain
   if (!r.ok) throw new Error(`Gemini ${model}: HTTP ${r.status} ${(await r.text()).slice(0, 160)}`);
   const j = await r.json();
   return j?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
@@ -110,7 +111,8 @@ export async function scoreBatch(env, items, budget) {
       if (Object.keys(results).length) return { provider: name, results, errors, used: name };
       errors.push(`${name}: reply had no valid items`);
     } catch (e) {
-      errors.push(String(e.message || e));
+      const msg = String(e.message || e);
+      errors.push(/abort/i.test(msg) ? `${name}: no reply within 55s (timed out)` : msg);
     }
   }
   return { provider: null, results: {}, errors, used: null };

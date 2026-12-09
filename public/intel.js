@@ -365,7 +365,8 @@
         <div class="checks">${Object.entries(CATS).map(([k, l]) => `<label><input type="checkbox" data-cat="${k}" ${s.categories[k] !== false ? "checked" : ""}> ${l}</label>`).join("")}</div>
         <label>Key levels to watch (one per line: price, note) — shown only because you entered them</label>
         <textarea id="s_levels">${esc((s.levels || []).map((l) => `${l.price ?? l}${l.note ? ", " + l.note : ""}`).join("\n"))}</textarea>
-        ${cfg.telegramBot ? `<button class="ibtn" id="tgfind" style="margin-top:10px">Find my Telegram chat ID</button><div id="tgout" class="m"></div>` : ""}
+        ${cfg.telegramBot ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="ibtn" id="tgfind">Find my Telegram chat ID</button>
+          ${cfg.telegram ? `<button class="ibtn gold" id="tgtest">Send test Telegram</button>` : ""}</div><div id="tgout" class="m"></div>` : ""}
       </div>
 
       <div class="isec">Rules (explainable, editable)</div>
@@ -397,6 +398,12 @@
       try { const r = await api("/api/telegram/chats", { admin: true });
         out.innerHTML = r.chats.length ? r.chats.map((c) => `Chat <b>${esc(c.id)}</b> — ${esc(c.name)} (${esc(c.type)})`).join("<br>") + "<br>Copy the number into TELEGRAM_CHAT_ID." : esc(r.hint);
       } catch (e) { out.textContent = e.message; }
+    });
+    document.getElementById("tgtest")?.addEventListener("click", async () => {
+      const out = document.getElementById("tgout");
+      out.textContent = "Sending…";
+      try { const r = await api("/api/telegram/test", { admin: true }); out.innerHTML = r.ok ? '<span class="ok">Sent ✓ — check Telegram</span>' : `<span class="bad">${esc(r.error)}</span>`; }
+      catch (e) { out.textContent = e.message; }
     });
     document.getElementById("ssave").onclick = async () => {
       const msg = document.getElementById("smsg");

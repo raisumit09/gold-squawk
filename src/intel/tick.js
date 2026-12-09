@@ -51,10 +51,12 @@ export async function runTick(env, nowArg) {
     }, log);
   }
   const gq = cfg.gdeltQueries || [];
-  if (gq.length && (all || m % 15 === 7)) {
+  if (gq.length && (all || (m % 15 === 7 && !(plan.gdeltPauseUntil > now)))) {
     const q = gq[Math.floor(m / 15) % gq.length];
     await step(env, "gdelt", "GDELT global news", async () => {
-      const items = await fetchGdelt(env, q);
+      let items;
+      try { items = await fetchGdelt(env, q); }
+      catch (e) { if (e.backoff) await hub(env, "/internal/source", { key: "gdelt:pause", pauseMin: 60 }); throw e; }
       return (await hub(env, "/internal/ingest", { items })).added;
     }, log);
   }
@@ -135,7 +137,10 @@ export async function runTick(env, nowArg) {
   // ---- 6. Alerts: Telegram + spoken squawk + page banner ----
   const alerts = await hub(env, "/internal/alerts/claim", {});
   for (const a of alerts) {
-    if (a.telegram) { try { await sendTelegram(env, a.tg); } catch (e) { log.push("telegram: " + e.message); } }
+    if (a.telegram) {
+      try { await sendTelegram(env, a.tg); await hub(env, "/internal/source", { key: "telegram", name: "Telegram delivery", ok: true, count: 1 }); }
+      catch (e) { await hub(env, "/internal/source", { key: "telegram", name: "Telegram delivery", ok: false, error: e.message }); log.push("telegram: " + e.message); }
+    }
     try {
       await squawkStub(env).fetch("https://squawk/internal/announce", {
         method: "POST", headers: { "Content-Type": "application/json" },

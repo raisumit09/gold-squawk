@@ -12,7 +12,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { IntelHub } from "./intel/hub.js";
 import { runTick, intelStub } from "./intel/tick.js";
-import { xfetch } from "./intel/sources.js";
+import { xfetch, sendTelegram } from "./intel/sources.js";
 
 export { IntelHub };
 
@@ -38,12 +38,17 @@ export default {
 
     if (path.startsWith("/api/")) {
       const isWrite = request.method === "POST";
-      const adminPaths = ["/api/settings", "/api/actual", "/api/journal", "/api/telegram/chats", "/api/run"];
-      if ((isWrite || adminPaths.slice(3).includes(path)) && adminPaths.includes(path)) {
+      const adminPaths = ["/api/settings", "/api/actual", "/api/journal", "/api/telegram/chats", "/api/run", "/api/telegram/test"];
+      if ((isWrite || ["/api/telegram/chats", "/api/run", "/api/telegram/test"].includes(path)) && adminPaths.includes(path)) {
         if (!env.ADMIN_KEY) return json({ error: "Set the ADMIN_KEY secret in Cloudflare to enable admin actions." }, 403);
         if (request.headers.get("X-Admin-Key") !== env.ADMIN_KEY) return json({ error: "Wrong admin key" }, 401);
       }
       if (path === "/api/telegram/chats") return telegramChats(env);
+      if (path === "/api/telegram/test") {
+        if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return json({ ok: false, error: "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secret is missing." });
+        try { await sendTelegram(env, "✅ <b>Gold Squawk test</b>\nTelegram alerts are connected. You'll get S1/S2 news, data releases and the morning brief here."); return json({ ok: true }); }
+        catch (e) { return json({ ok: false, error: String(e.message || e) }); }
+      }
       if (path === "/api/run") { const log = await runTick(env); return json({ ok: true, log }); }
       if (path === "/api/config") return json(configFlags(env));
       return intelStub(env).fetch(request);

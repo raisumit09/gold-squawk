@@ -89,12 +89,14 @@ export async function fetchGdelt(env, query) {
   const url = "https://api.gdeltproject.org/api/v2/doc/doc?query=" + encodeURIComponent(query) +
     "&mode=ArtList&format=json&maxrecords=75&timespan=30min&sort=DateDesc";
   const r = await xfetch(env, url, { timeout: 20000 }, "gdelt");
-  if (!r.ok) throw new Error(`GDELT: HTTP ${r.status}`);
+  if (!r.ok) { const e = new Error(`GDELT: HTTP ${r.status}${r.status === 429 ? " (too many requests — pausing 1h)" : ""}`); e.backoff = r.status === 429; throw e; }
   const text = await r.text();
   let j;
   try { j = JSON.parse(text); } catch {
     const msg = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 140);
-    throw new Error(/limit|too many|slow down/i.test(msg) ? `GDELT rate limit — will retry later: "${msg}"` : `GDELT replied: "${msg || "(empty)"}"`);
+    const e = new Error(/limit|too many|slow down/i.test(msg) ? `GDELT rate limit — pausing 1h: "${msg}"` : `GDELT replied: "${msg || "(empty)"}"`);
+    e.backoff = /limit|too many|slow down/i.test(msg);
+    throw e;
   }
   return (j.articles || []).map((a) => {
     const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(a.seendate || "");
@@ -192,5 +194,6 @@ export async function sendTelegram(env, text) {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: text.slice(0, 4000), parse_mode: "HTML", disable_web_page_preview: true }),
   }, "telegram");
-  return r.ok;
+  if (!r.ok) throw new Error(`Telegram: ${(await r.json().catch(() => ({}))).description || "HTTP " + r.status}`);
+  return true;
 }
