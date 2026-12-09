@@ -79,6 +79,8 @@ export class IntelHub extends DurableObject {
 
   settings() {
     const s = { ...DEFAULT_SETTINGS, ...(this.get("settings", {}) || {}) };
+    // drop the retired Treasury RSS address from previously saved settings
+    s.feeds = (s.feeds || []).filter((f) => !/home\.treasury\.gov\/news\/press-releases\/feed/.test(f.url || ""));
     s.rules = { ...DEFAULT_SETTINGS.rules, ...(s.rules || {}) };
     s.categories = { ...DEFAULT_SETTINGS.categories, ...(s.categories || {}) };
     return s;
@@ -636,7 +638,8 @@ export class IntelHub extends DurableObject {
 
   status(now) {
     const day = istDay(now);
-    return { now, sources: this.get("sources", {}), ai: { used: this.get("ai:" + day, {}), caps: this.settings().aiDailyCap,
+    const sources = Object.fromEntries(Object.entries(this.get("sources", {})).filter(([, v]) => now - (v.at || 0) < DAY));
+    return { now, sources, ai: { used: this.get("ai:" + day, {}), caps: this.settings().aiDailyCap,
       lastErrors: this.get("ai:lastErrors", null) }, calendarLast: this.get("cal:last", null),
       pending: this.one("SELECT COUNT(*) AS n FROM stories WHERE status='pending'").n,
       lastDigest: this.get("digest:last", null), lastTick: this.get("tick:last", null) };

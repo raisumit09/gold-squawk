@@ -15,5 +15,6 @@
     { "tag": "v2", "new_sqlite_classes": ["IntelHub"] }
   ],
   "triggers": { "crons": ["* * * * *"] },
+  "keep_vars": true,
   "observability": { "enabled": true }
 }

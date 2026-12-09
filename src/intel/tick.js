@@ -52,8 +52,8 @@ export async function runTick(env, nowArg) {
     }, log);
   }
   const gq = cfg.gdeltQueries || [];
-  if (gq.length && (all || m % 5 === 0)) {
-    const q = gq[Math.floor(m / 5) % gq.length];
+  if (gq.length && (all || m % 15 === 7)) {
+    const q = gq[Math.floor(m / 15) % gq.length];
     await step(env, "gdelt", "GDELT global news", async () => {
       const items = await fetchGdelt(env, q);
       return (await hub(env, "/internal/ingest", { items })).added;

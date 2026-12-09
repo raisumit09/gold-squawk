@@ -8,7 +8,6 @@ export const DEFAULT_FEEDS = [
   { name: "Federal Reserve speeches", url: "https://www.federalreserve.gov/feeds/speeches.xml", every: 5 },
   { name: "BLS latest releases", url: "https://www.bls.gov/feed/bls_latest.rss", every: 5 },
   { name: "ECB press", url: "https://www.ecb.europa.eu/rss/press.html", every: 10 },
-  { name: "US Treasury press releases", url: "https://home.treasury.gov/news/press-releases/feed", every: 10 },
 ];
 
 export const DEFAULT_NEWS_QUERIES = [
@@ -93,7 +92,10 @@ export async function fetchGdelt(env, query) {
   if (!r.ok) throw new Error(`GDELT: HTTP ${r.status}`);
   const text = await r.text();
   let j;
-  try { j = JSON.parse(text); } catch { throw new Error("GDELT: non-JSON reply (rate limited?)"); }
+  try { j = JSON.parse(text); } catch {
+    const msg = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 140);
+    throw new Error(/limit|too many|slow down/i.test(msg) ? `GDELT rate limit — will retry later: "${msg}"` : `GDELT replied: "${msg || "(empty)"}"`);
+  }
   return (j.articles || []).map((a) => {
     const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(a.seendate || "");
     const ts = m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : Date.now();
