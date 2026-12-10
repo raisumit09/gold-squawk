@@ -359,6 +359,7 @@
         <span class="muted">Waiting for AI</span><span>${st.pending} stories</span>
         <span class="muted">Calendar</span><span>${st.calendarLast ? ago(st.calendarLast) : "never"}</span>
         <span class="muted">Last digest</span><span>${esc(st.lastDigest || "none yet")}</span>
+        ${st.db ? `<span class="muted">Database use</span><span>${st.db.reads.toLocaleString()} rows read since ${ago(st.db.since)} <span class="muted">(free limit 5,000,000/day)</span></span>` : ""}
         ${st.ai.lastErrors ? `<span class="muted">Last AI error</span><span class="bad">${esc(st.ai.lastErrors.errors.join(" | "))} (${ago(st.ai.lastErrors.at)})</span>` : ""}
       </div>
       <div class="iwrap"><table class="ical" style="margin-top:8px"><tr><th>Source</th><th>Status</th><th>Last OK</th><th>Note</th></tr>
@@ -492,7 +493,7 @@
         ${stale ? "<br>Gold price is not fresh (market closed or no alert) — gaps may be misleading." : ""}</div>
       <div class="fnote">Token price = mid of best bid/ask on Delta. Gap = token − spot gold. Tokens trade 24/7; spot gold does not.</div>`;
   }
-  setInterval(() => { if (!document.hidden) renderTokens(); }, 10000);
+  setInterval(() => { if (!document.hidden) renderTokens(); }, 15000);
 
   // ======================= TRADE ALERTS =======================
   const liveGaps = {};
@@ -530,7 +531,7 @@
       </div>`;
     }).join("") + (recent.length ? `<div class="trecent">Recent: ${recent.map((t) => `<span class="${(t.result ?? 0) >= 0 ? "up" : "down"}">${t.side === "LONG" ? "▲" : "▼"} ${t.result === null ? esc(t.status) : (t.result >= 0 ? "+" : "−") + "$" + f2(Math.abs(t.result))}</span>`).join(" · ")}</div>` : "");
   }
-  setInterval(() => { if (!document.hidden) loadTrades(); }, 20000);
+  setInterval(() => { if (!document.hidden) loadTrades(); }, 30000);
 
   // ----- ring sound (Web Audio; unlocked by the first tap anywhere on the page) -----
   let actx = null;
@@ -612,7 +613,7 @@
     openStory(+a.dataset.open).then(() => root.scrollIntoView({ behavior: "smooth", block: "start" }));
   }));
   window.addEventListener("squawk-msg", (ev) => { if (ev.detail?.type === "intel_alert") renderRails(); });
-  setInterval(() => { if (!document.hidden) renderRails(); }, 60000);
+  setInterval(() => { if (!document.hidden) renderRails(); }, 120000);
 
   (async () => {
     isAdmin = await verifyAdmin();

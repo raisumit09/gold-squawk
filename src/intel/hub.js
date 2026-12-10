@@ -71,13 +71,73 @@ export class IntelHub extends DurableObject {
         note TEXT, status TEXT, created_price REAL, gap_paxg REAL, gap_xaut REAL, triggered_at INTEGER, closed_at INTEGER,
         close_price REAL, result REAL, sl_orig REAL, updated INTEGER);
       CREATE INDEX IF NOT EXISTS tr_status ON trades(status);
+      CREATE INDEX IF NOT EXISTS st_goldat ON stories(gold_at_ts);
+      CREATE INDEX IF NOT EXISTS ev_goldat ON events(gold_at_ts);
+      CREATE INDEX IF NOT EXISTS al_ts ON alerts(ts);
+      CREATE INDEX IF NOT EXISTS dg_ts ON digests(ts);
     `);
   }
 
   // ---------------- small helpers ----------------
-  q(sql, ...b) { return this.sql.exec(sql, ...b.map(nn)).toArray(); }
+  // ================= MEMORY LAYER (keeps free-tier row reads low) =================
+  // Working data lives in memory; the database is read once on start-up, then only for new/changed rows.
+  M() { return (this.mem = this.mem || { cache: new Map(), ticks: {}, stories: null, recent: null }); }
+  cached(key, ttl, fn) {
+    const c = this.M().cache, hit = c.get(key), t = Date.now();
+    if (hit && hit.exp > t) return hit.val;
+    const val = fn();
+    c.set(key, { exp: t + ttl, val });
+    if (c.size > 200) for (const k of c.keys()) { c.delete(k); if (c.size < 150) break; }
+    return val;
+  }
+  invalidate(...prefixes) { const c = this.M().cache; for (const k of [...c.keys()]) if (prefixes.some((p) => k.startsWith(p))) c.delete(k); }
+  // last 24h of ticks per symbol, ascending [ts, price]
+  memTicks(sym) {
+    const m = this.M();
+    if (!m.ticks[sym]) m.ticks[sym] = this.q("SELECT ts, price FROM ticks WHERE symbol=? AND ts>=? ORDER BY ts", sym, Date.now() - DAY).map((r) => [r.ts, r.price]);
+    return m.ticks[sym];
+  }
+  pushTick(sym, ts, price) {
+    const arr = this.M().ticks[sym];
+    if (!arr) return;
+    arr.push([ts, price]);
+    if (arr.length > 1 && arr[arr.length - 2][0] > ts) arr.sort((a, b) => a[0] - b[0]);
+    const cut = Date.now() - DAY;
+    let i = 0; while (i < arr.length && arr[i][0] < cut) i++;
+    if (i) arr.splice(0, i);
+  }
+  priceAt(sym, ts, maxAgeMs) {   // last tick at or before ts (binary search)
+    const a = this.memTicks(sym);
+    let lo = 0, hi = a.length - 1, ans = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (a[mid][0] <= ts) { ans = mid; lo = mid + 1; } else hi = mid - 1; }
+    return ans >= 0 && ts - a[ans][0] <= maxAgeMs ? a[ans][1] : null;
+  }
+  // lightweight index of recent stories (36h) for ranking, factors and de-duplication
+  memStories() {
+    const m = this.M();
+    if (!m.stories) {
+      m.stories = new Map();
+      for (const r of this.q("SELECT id, category, gold_bias, severity, r, i, c, first_seen, last_updated, hidden, title, tokens FROM stories WHERE last_updated>?", Date.now() - 36 * H))
+        m.stories.set(r.id, { ...r, tok: JSON.parse(r.tokens || "[]"), tokens: undefined });
+    }
+    const cut = Date.now() - 36 * H;
+    for (const [id, v] of m.stories) if (v.last_updated < cut) m.stories.delete(id);
+    return m.stories;
+  }
+  syncStory(s, tok) {
+    const map = this.M().stories;
+    if (!map || !s) return;
+    const prev = map.get(s.id);
+    map.set(s.id, { id: s.id, category: s.category, gold_bias: s.gold_bias, severity: s.severity, r: s.r, i: s.i, c: s.c,
+      first_seen: s.first_seen, last_updated: s.last_updated, hidden: s.hidden, title: s.title, tok: tok || prev?.tok || JSON.parse(s.tokens || "[]") });
+    this.invalidate("top", "rails", "brief", "news", "factors");
+  }
+
+  // Every query counts rows read/written, so the free-tier budget can be watched.
+  q(sql, ...b) { const c = this.sql.exec(sql, ...b.map(nn)); const a = c.toArray(); this.meter(c); return a; }
   one(sql, ...b) { return this.q(sql, ...b)[0] || null; }
-  run(sql, ...b) { this.sql.exec(sql, ...b.map(nn)); }
+  run(sql, ...b) { this.meter(this.sql.exec(sql, ...b.map(nn))); }
+  meter(c) { this.rr = (this.rr || 0) + (c.rowsRead || 0); this.rw = (this.rw || 0) + (c.rowsWritten || 0); }
   get(k, d = null) { const r = this.one("SELECT v FROM kv WHERE k=?", k); if (!r) return d; try { return JSON.parse(r.v); } catch { return d; } }
   set(k, v) { this.run("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, JSON.stringify(v)); }
 
@@ -107,8 +167,21 @@ export class IntelHub extends DurableObject {
     const p = url.pathname;
     const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
     const now = Date.now();
+    const r0 = this.rr || 0;
+    try { return await this.route(p, url, request, body, now); }
+    finally {
+      const d = (this.rr || 0) - r0;
+      this.usage = this.usage || {};
+      const u = this.usage[p] = this.usage[p] || { calls: 0, reads: 0 };
+      u.calls++; u.reads += d;
+    }
+  }
+
+  async route(p, url, request, body, now) {
     try {
       switch (p) {
+        case "/internal/usage": return json({ totalReads: this.rr || 0, totalWrites: this.rw || 0, byPath: this.usage || {} });
+        case "/internal/seed": if (this.env.TEST_MOCK_BASE) return json(this.seed(now)); return json({ error: "dev only" }, 403);
         // internal (called only by the Worker)
         case "/internal/plan": return json(this.plan(now));
         case "/internal/ingest": return json(this.ingest(body.items || [], now));
@@ -123,14 +196,14 @@ export class IntelHub extends DurableObject {
         case "/internal/digest/facts": return json(this.digestFacts(now));
         case "/internal/digest/save": return json(this.saveDigest(body, now));
         // public API
-        case "/api/brief": return json(this.brief(now));
-        case "/api/rails": return json({ now, top: this.topStories(now, 12), factors: this.factors(now) });
+        case "/api/brief": return json(this.cached("brief", 90e3, () => this.brief(now)));
+        case "/api/rails": return json(this.cached("rails", 90e3, () => ({ now, top: this.topStories(now, 12), factors: this.factors(now) })));
         case "/internal/gapctx": return json(this.gapContext(now));
-        case "/api/news": return json(this.news(url.searchParams, now));
+        case "/api/news": return json(this.cached("news:" + url.search, 60e3, () => this.news(url.searchParams, now)));
         case "/api/story": return json(this.story(+url.searchParams.get("id"), now));
-        case "/api/calendar": return json(this.calendar(url.searchParams, now));
+        case "/api/calendar": return json(this.cached("cal:" + url.search.replace(/from=\d+|to=\d+/g, ""), 60e3, () => this.calendar(url.searchParams, now)));
         case "/api/digest": return json(this.digest(url.searchParams.get("day")));
-        case "/api/stats": return json(this.stats());
+        case "/api/stats": return json(this.cached("stats", 600e3, () => this.stats()));
         case "/api/status": return json(this.status(now));
         case "/api/settings":
           if (request.method === "POST") return json(this.saveSettings(body));
@@ -147,6 +220,25 @@ export class IntelHub extends DurableObject {
     } catch (e) {
       return json({ error: String(e?.message || e) }, 500);
     }
+  }
+
+  // Dev-only: a realistic day of data to measure query cost.
+  seed(now) {
+    const cats = Object.keys(CATEGORIES);
+    for (let i = 0; i < 1000; i++) {
+      const ts = now - Math.floor(Math.random() * DAY);
+      const row = this.one(`INSERT INTO stories(title, first_seen, last_updated, category, tokens, source_count, quality, official, status,
+        gold_bias, gold_conf, usd_bias, impact, r, i, c, priority, severity, analysis_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+        `Seed story ${i} about gold fed yields`, ts, ts, cats[i % cats.length], JSON.stringify(["seed", "story", "gold" + (i % 50), "fed" + i]),
+        1 + (i % 3), "ESTABLISHED", 0, "scored", i % 2 ? "BULLISH" : "BEARISH", "MEDIUM", "MIXED", "MEDIUM", 3, 3, 4, 144, 3, "seed");
+      this.run("INSERT INTO articles(story_id,url,url_key,title,publisher,domain,quality,published_at,fetched_at,via) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        row.id, "https://x.com/" + i, "seed" + i, "t", "Pub", "reuters.com", "ESTABLISHED", ts, ts, "gnews");
+    }
+    for (let i = 0; i < 3000; i++) this.run("INSERT INTO ticks(ts,symbol,price,source) VALUES(?,?,?,?)", now - i * 28000, GOLD, 3770 + Math.sin(i / 50) * 10, "TradingView");
+    for (const sym of ["PAXGUSD", "XAUTUSD"]) for (let i = 0; i < 1440; i++)
+      this.run("INSERT INTO ticks(ts,symbol,price,source) VALUES(?,?,?,?)", now - i * 60000 + 500, sym, 3772 + Math.sin(i / 40) * 10, "Delta Exchange India");
+    this.rr = 0; this.usage = {};
+    return { ok: true };
   }
 
   // ---------------- plan (what the Worker should do this minute) ----------------
@@ -181,9 +273,10 @@ export class IntelHub extends DurableObject {
     }
     // 2) market reaction after alerts (+15m / +60m)
     for (const tbl of ["stories", "events"]) {
-      for (const r of this.q(`SELECT id, gold_at_ts FROM ${tbl} WHERE gold_at IS NOT NULL AND gold_60 IS NULL AND gold_at_ts<?`, now - 15 * MIN)) {
-        const p15 = this.one("SELECT price FROM ticks WHERE symbol=? AND ts>=? AND ts<=? ORDER BY ts LIMIT 1", GOLD, r.gold_at_ts + 15 * MIN, r.gold_at_ts + 30 * MIN);
-        const p60 = this.one("SELECT price FROM ticks WHERE symbol=? AND ts>=? AND ts<=? ORDER BY ts LIMIT 1", GOLD, r.gold_at_ts + 60 * MIN, r.gold_at_ts + 90 * MIN);
+      for (const r of this.q(`SELECT id, gold_at_ts FROM ${tbl} WHERE gold_at_ts>? AND gold_at_ts<? AND gold_60 IS NULL`, now - 4 * H, now - 15 * MIN)) {
+        const after = (from, to) => { const a = this.memTicks(GOLD).find((t) => t[0] >= from && t[0] <= to); return a ? { price: a[1] } : null; };
+        const p15 = after(r.gold_at_ts + 15 * MIN, r.gold_at_ts + 30 * MIN);
+        const p60 = after(r.gold_at_ts + 60 * MIN, r.gold_at_ts + 90 * MIN);
         if (p15) this.run(`UPDATE ${tbl} SET gold_15=? WHERE id=? AND gold_15 IS NULL`, p15.price, r.id);
         if (p60) this.run(`UPDATE ${tbl} SET gold_60=? WHERE id=?`, p60.price, r.id);
         else if (now - r.gold_at_ts > 3 * H) this.run(`UPDATE ${tbl} SET gold_60=-1 WHERE id=?`, r.id); // no data
@@ -204,11 +297,15 @@ export class IntelHub extends DurableObject {
 
   sourceStatus(b, now) {
     if (b.key === "gdelt:pause") { this.set("gdelt:pauseUntil", now + (b.pauseMin || 60) * MIN); return; }
-    const st = this.get("sources", {});
+    const m = this.M();
+    const st = m.sources || (m.sources = this.get("sources", {}));
     const prev = st[b.key] || {};
     st[b.key] = { name: b.name || b.key, ok: !!b.ok, at: now, count: b.count ?? prev.count ?? 0,
       error: b.ok ? null : String(b.error || "").slice(0, 200), lastOk: b.ok ? now : prev.lastOk || null };
-    this.set("sources", st);
+    // persist only when something changed state, or every 10 minutes (saves writes)
+    if (prev.ok !== st[b.key].ok || prev.error !== st[b.key].error || now - (m.sourcesSaved || 0) > 10 * MIN) {
+      this.set("sources", st); m.sourcesSaved = now;
+    }
   }
 
   // ---------------- ingestion: filter -> dedupe -> cluster ----------------
@@ -216,8 +313,7 @@ export class IntelHub extends DurableObject {
     const rules = this.rules();
     const aiOn = !!(this.env.GEMINI_API_KEY || this.env.GROQ_API_KEY);
     let added = 0, merged = 0, skipped = 0;
-    const recent = this.q("SELECT id, tokens FROM stories WHERE last_updated>?", now - 36 * H)
-      .map((r) => ({ id: r.id, tok: JSON.parse(r.tokens || "[]") }));
+    const recent = [...this.memStories().values()].map((r) => ({ id: r.id, tok: r.tok }));
     for (const it of items) {
       if (!it?.title || !it?.url) { skipped++; continue; }
       if (it.published_at && now - it.published_at > 24 * H) { skipped++; continue; }   // old news is not news
@@ -291,6 +387,8 @@ export class IntelHub extends DurableObject {
     if (s.c && C !== s.c) changes.push(`Source confidence ${s.c} → ${C}`);
     this.run("UPDATE stories SET i=?, c=?, priority=?, severity=?, changed=COALESCE(?, changed) WHERE id=?",
       I, C, priority, severity, changes.length ? changes.join("; ") : null, id);
+    this.memStories();
+    this.syncStory({ ...s, i: I, c: C, priority, severity }, null);
     if (changes.length && !silent) this.addTimeline(id, now, "rescore", changes.join("; "));
     if (s.status !== "pending") this.maybeAlertStory(id, now);
   }
@@ -444,6 +542,7 @@ export class IntelHub extends DurableObject {
     if (!Number.isFinite(p) || p <= 0) return;
     const sym = String(symbol).toUpperCase();
     this.run("INSERT INTO ticks(ts, symbol, price, source) VALUES(?,?,?,?)", ts, sym, p, source);
+    if (!/daily/i.test(source)) this.pushTick(sym, ts, p);
     if (sym === GOLD && source !== "Simulated") this.checkTrades(p, ts);
   }
 
@@ -637,8 +736,8 @@ export class IntelHub extends DurableObject {
   snapshotData(now) {
     const gold = this.quote(GOLD, now, 30 * MIN);
     if (gold) {
-      const r = this.one("SELECT MIN(price) AS lo, MAX(price) AS hi FROM ticks WHERE symbol=? AND ts>=?", GOLD, now - 12 * H);
-      gold.range12h = r?.lo ? { lo: r.lo, hi: r.hi } : null;
+      const pts = this.memTicks(GOLD).filter((t) => t[0] >= now - 12 * H).map((t) => t[1]);
+      gold.range12h = pts.length ? { lo: Math.min(...pts), hi: Math.max(...pts) } : null;
     }
     const pick = (a, b) => this.quote(a, now) || this.quote(b, now);
     const dxy = pick("DXY", "DTWEXBGS");
@@ -689,7 +788,7 @@ export class IntelHub extends DurableObject {
     const limit = Math.min(+sp.get("limit") || 30, 100);
     const order = sp.get("sort") === "priority" ? "priority DESC, last_updated DESC" : "last_updated DESC";
     const rows = this.q(`SELECT * FROM stories WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ${limit}`, ...b);
-    return { stories: rows.map((s) => this.storyOut(s, now)), total: this.one("SELECT COUNT(*) AS n FROM stories WHERE hidden=0").n };
+    return { stories: rows.map((s) => this.storyOut(s, now)), total: this.cached("count", 1800e3, () => this.one("SELECT COUNT(*) AS n FROM stories WHERE hidden=0").n) };
   }
 
   story(id, now) {
@@ -718,8 +817,15 @@ export class IntelHub extends DurableObject {
   }
 
   topStories(now, n = 10) {
-    return this.q("SELECT * FROM stories WHERE hidden=0 AND first_seen>? ORDER BY severity, priority DESC LIMIT 60", now - DAY)
-      .map((s) => this.storyOut(s, now)).sort((a, b) => b.score.priority - a.score.priority || a.severity - b.severity).slice(0, n);
+    return this.cached("top:" + n, 90e3, () => {
+      const ranked = [...this.memStories().values()].filter((s) => !s.hidden && s.first_seen > now - DAY)
+        .map((s) => ({ id: s.id, sev: s.severity || 4, p: (s.r || 0) * (s.i || 0) * freshnessScore(s.first_seen, now) * (s.c || 0) }))
+        .sort((a, b) => b.p - a.p || a.sev - b.sev).slice(0, n);
+      if (!ranked.length) return [];
+      const rows = this.q(`SELECT * FROM stories WHERE id IN (${ranked.map(() => "?").join(",")})`, ...ranked.map((r) => r.id));
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      return ranked.map((r) => byId.get(r.id)).filter(Boolean).map((s) => this.storyOut(s, now));
+    });
   }
 
   watchList(now) {
@@ -729,7 +835,8 @@ export class IntelHub extends DurableObject {
       out.push({ kind: "event", ts: e.ts, text: `${e.country} ${lookup(e.title, e.country)?.name || e.title} at ${istHHMM(e.ts)} IST` +
         ` — consensus ${e.consensus ?? e.forecast ?? "Unavailable"}, previous ${e.previous || "—"}` });
     }
-    for (const s of this.q("SELECT id, title, gold_bias, severity, last_updated FROM stories WHERE hidden=0 AND severity<=2 AND last_updated>? ORDER BY severity, last_updated DESC LIMIT 4", now - 6 * H)) {
+    for (const s of [...this.memStories().values()].filter((x) => !x.hidden && x.severity <= 2 && x.last_updated > now - 6 * H)
+      .sort((a, b) => a.severity - b.severity || b.last_updated - a.last_updated).slice(0, 4)) {
       out.push({ kind: "story", id: s.id, text: `Developing (${SEV_LABEL[s.severity]}): ${s.title} — Gold ${s.gold_bias}` });
     }
     for (const lv of st.levels || []) {
@@ -741,19 +848,22 @@ export class IntelHub extends DurableObject {
 
   // ---------- Gold-token gaps: token price minus spot gold (XAUUSD from the squawk feed) ----------
   gapContext(now) {
-    const gold = this.lastPrice(GOLD);
-    const out = { gold: gold ? { price: gold.price, ts: gold.ts, source: gold.source } : null, symbols: {} };
-    for (const sym of ["PAXGUSD", "XAUTUSD"]) {
-      const rows = this.q(`SELECT t.ts, t.price,
-          (SELECT g.price FROM ticks g WHERE g.symbol=? AND g.ts<=t.ts AND g.ts>=t.ts-180000 ORDER BY g.ts DESC LIMIT 1) AS gold
-        FROM ticks t WHERE t.symbol=? AND t.ts>=? ORDER BY t.ts`, GOLD, sym, now - DAY);
-      const pts = rows.filter((r) => r.gold).map((r) => ({ ts: r.ts, gap: +(r.price - r.gold).toFixed(2), pct: +((r.price - r.gold) / r.gold * 100).toFixed(3) }));
-      const stat = (list) => list.length ? { n: list.length, avg: +(list.reduce((a, p) => a + p.gap, 0) / list.length).toFixed(2),
-        min: Math.min(...list.map((p) => p.gap)), max: Math.max(...list.map((p) => p.gap)) } : null;
-      out.symbols[sym] = { h1: stat(pts.filter((p) => p.ts >= now - H)), d1: stat(pts),
-        spark: pts.filter((p) => p.ts >= now - 2 * H).map((p) => [p.ts, p.gap]) };
-    }
-    return out;
+    return this.cached("gapctx", 60e3, () => {
+      const g = this.memTicks(GOLD), last = g[g.length - 1];
+      const out = { gold: last ? { price: last[1], ts: last[0], source: "TradingView" } : null, symbols: {} };
+      for (const sym of ["PAXGUSD", "XAUTUSD"]) {
+        const pts = [];
+        for (const [ts, price] of this.memTicks(sym)) {
+          const gp = this.priceAt(GOLD, ts, 3 * MIN);
+          if (gp) pts.push({ ts, gap: +(price - gp).toFixed(2) });
+        }
+        const stat = (list) => list.length ? { n: list.length, avg: +(list.reduce((a, p) => a + p.gap, 0) / list.length).toFixed(2),
+          min: Math.min(...list.map((p) => p.gap)), max: Math.max(...list.map((p) => p.gap)) } : null;
+        out.symbols[sym] = { h1: stat(pts.filter((p) => p.ts >= now - H)), d1: stat(pts),
+          spark: pts.filter((p) => p.ts >= now - 2 * H).map((p) => [p.ts, p.gap]) };
+      }
+      return out;
+    });
   }
 
   // ---------- What is moving Gold right now (right-hand panel) ----------
@@ -799,8 +909,7 @@ export class IntelHub extends DurableObject {
       storyFactor(key, name, fallbackCats, "No recent official release recorded; reading from news flow.");
     };
     const storyFactor = (key, name, cats, note) => {
-      const rows = this.q(`SELECT gold_bias, severity, title, first_seen FROM stories WHERE hidden=0 AND first_seen>? AND category IN (${cats.map(() => "?").join(",")})`,
-        now - DAY, ...cats);
+      const rows = [...this.memStories().values()].filter((r) => !r.hidden && r.first_seen > now - DAY && cats.includes(r.category));
       if (!rows.length) { out.push({ key, name, effect: "NEUTRAL", reading: "No relevant stories in 24h", why: note || "Quiet — no pressure from this driver.", source: "News pipeline" }); return; }
       const w = (s) => (s === 1 ? 3 : s === 2 ? 2 : 1);
       let bull = 0, bear = 0;
@@ -907,11 +1016,12 @@ export class IntelHub extends DurableObject {
 
   status(now) {
     const day = istDay(now);
-    const sources = Object.fromEntries(Object.entries(this.get("sources", {})).filter(([, v]) => now - (v.at || 0) < DAY));
+    const sources = Object.fromEntries(Object.entries(this.M().sources || this.get("sources", {})).filter(([, v]) => now - (v.at || 0) < DAY));
     return { now, sources, ai: { used: this.get("ai:" + day, {}), caps: this.settings().aiDailyCap,
       lastErrors: this.get("ai:lastErrors", null) }, calendarLast: this.get("cal:last", null),
       pending: this.one("SELECT COUNT(*) AS n FROM stories WHERE status='pending'").n,
-      lastDigest: this.get("digest:last", null), lastTick: this.get("tick:last", null) };
+      lastDigest: this.get("digest:last", null), lastTick: this.get("tick:last", null),
+      db: { reads: this.rr || 0, writes: this.rw || 0, since: (this.M().started = this.M().started || now) } };
   }
 
   saveSettings(b) {
@@ -941,3 +1051,4 @@ function spokenPrice(v) {
   if (ip.length === 4) { const hi = ip.slice(0, 2), lo = ip.slice(2); w = lo === "00" ? `${hi} hundred` : lo[0] === "0" ? `${hi} oh ${lo[1]}` : `${hi} ${lo}`; }
   return dec[0] !== "0" ? `${w} point ${dec[0]}` : w;
 }
+

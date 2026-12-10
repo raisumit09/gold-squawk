@@ -53,6 +53,8 @@ export default {
       }
       if (path === "/api/run") { const log = await runTick(env); return json({ ok: true, log }); }
       if (path === "/api/config") return json(configFlags(env));
+      if (path === "/api/dev/usage" && env.TEST_MOCK_BASE) return intelStub(env).fetch("https://intel/internal/usage");
+      if (path === "/api/dev/seed" && env.TEST_MOCK_BASE) return intelStub(env).fetch("https://intel/internal/seed", { method: "POST" });
       if (path === "/api/tokens") return tokens(env, ctx);
       if (path === "/api/trades" && request.method === "POST") {
         // attach live token prices so PAXG/XAUT levels use the gap at this exact moment
@@ -95,11 +97,10 @@ export default {
 };
 
 // Live PAXG / XAUT quotes from Delta Exchange India + gap vs spot gold. Cached 5 s so many open tabs = few upstream calls.
+// In-memory (per isolate) because the Cache API is a no-op on *.workers.dev addresses.
+let tokenMemo = { exp: 0, body: null };
 async function tokens(env, ctx) {
-  const cache = caches.default;
-  const key = new Request("https://cache.local/api/tokens");
-  const hit = await cache.match(key);
-  if (hit) return hit;
+  if (tokenMemo.body && tokenMemo.exp > Date.now()) return new Response(tokenMemo.body, { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=5" } });
   const [quotes, gctx] = await Promise.all([
     Promise.allSettled(DELTA_SYMBOLS.map((s) => fetchDelta(env, s))),
     intelStub(env).fetch("https://intel/internal/gapctx").then((r) => r.json()).catch(() => ({})),
@@ -112,10 +113,9 @@ async function tokens(env, ctx) {
     const gap = gold ? +(v.price - gold.price).toFixed(2) : null;
     return { ...v, gap, gapPct: gold ? +((v.price - gold.price) / gold.price * 100).toFixed(3) : null, ctx: gctx.symbols?.[sym] || null };
   });
-  const res = new Response(JSON.stringify({ now: Date.now(), gold, items, source: "Delta Exchange India (public API)" }), {
-    headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=5" } });
-  ctx.waitUntil(cache.put(key, res.clone()));
-  return res;
+  const body = JSON.stringify({ now: Date.now(), gold, items, source: "Delta Exchange India (public API)" });
+  tokenMemo = { exp: Date.now() + 8000, body };
+  return new Response(body, { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=5" } });
 }
 
 function configFlags(env) {
