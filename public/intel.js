@@ -186,16 +186,8 @@
       ${d ? `<div class="isec">Morning brief <span>${esc(d.day)} · generated ${tIST(d.generated_at)} IST</span></div>
         <div class="ov">${esc(d.overview)}<div class="by">Summary by ${esc(d.overview_by)} from the facts below · Top-story balance: ${d.balance.bull} Gold-bullish / ${d.balance.bear} Gold-bearish</div></div>`
         : `<div class="ov muted">The first morning brief is generated at your digest time (Settings). Live data below updates every minute.</div>`}
-      <div class="isec">Market snapshot <span>Session: ${esc(s.session)}</span></div>
-      <div class="igrid">
-        ${quoteCard(s.gold, "Gold spot", 2)} ${quoteCard(s.dxy, "US Dollar Index", 2)} ${quoteCard(s.y10, "US 10Y", 3, "%")}
-        ${quoteCard(s.y2, "US 2Y", 3, "%")} ${quoteCard(s.real, "10Y real yield", 2, "%")}
-        <div class="icard"><div class="k">Risk mood</div><div class="v" style="font-size:16px">${esc(s.mood.label)}</div><div class="m">${esc(s.mood.why)}</div></div>
-      </div>
       <div class="isec">Today's calendar <span>times in IST · * = consensus not yet frozen</span></div>
       ${b.calendar.length ? `<div class="iwrap"><table class="ical">${calHead}${calRows(b.calendar, true)}</table></div>` : `<div class="empty">No tracked releases in the next 24h.</div>`}
-      <div class="isec">Top stories that matter <span>last 24h, ranked by priority</span></div>
-      ${b.top.length ? b.top.map((x) => storyCard(x)).join("") : `<div class="empty">No relevant stories yet. The pipeline checks sources every minute.</div>`}
       <div class="isec">What to watch</div>
       ${b.watch.length ? `<ul class="watch">${b.watch.map((w) => `<li>${w.kind === "story" ? `<a href="#" data-open="${w.id}">${esc(w.text)}</a>` : esc(w.text)}</li>`).join("")}</ul>` : `<div class="empty">Nothing flagged.</div>`}
       ${DISC}`;
@@ -471,6 +463,8 @@
     if (!tokBox) return;
     let d;
     try { d = await api("/api/tokens"); } catch (e) { tokBox.innerHTML = `<div class="rhead">Gold tokens</div><div class="empty">Delta prices unavailable: ${esc(e.message)}</div>`; return; }
+    for (const t of d.items || []) liveGaps[t.symbol] = Number.isFinite(t.gap) ? t.gap : null;
+    renderTradeCards();
     const goldAge = d.gold ? (Date.now() - d.gold.ts) / 60000 : null;
     const stale = goldAge === null || goldAge > 5;
     const name = { PAXGUSD: "PAXG", XAUTUSD: "XAUT" };
@@ -480,8 +474,7 @@
         <div class="tok"><div class="tk">${name[t.symbol]}/USD <span>perp</span></div>
           <div class="tv">${money(t.price)}</div>
           <div class="tm">${t.chg24h !== null ? `<span class="${t.chg24h >= 0 ? "up" : "down"}">${t.chg24h >= 0 ? "+" : ""}${t.chg24h.toFixed(2)}% 24h</span>` : ""}</div>
-          <div class="tm">bid ${money(t.bid)} · ask ${money(t.ask)}</div>
-          <div class="tm">mark ${money(t.mark)}${t.funding !== null ? ` · funding ${t.funding.toFixed(4)}%` : ""}</div></div>`).join("")}</div>
+          <div class="tm">${t.bid && t.ask ? `spread $${(t.ask - t.bid).toFixed(2)}` : ""}${t.funding !== null ? ` · fund ${t.funding.toFixed(4)}%` : ""}</div></div>`).join("")}</div>
       ${d.items.map((t) => {
         if (t.error || t.gap === null) return `<div class="gap"><div class="gk">${name[t.symbol]} − Gold</div><div class="gv muted">Unavailable</div>
           <div class="gs">${d.gold ? "" : "Needs a live XAUUSD price from the squawk feed."}</div></div>`;
@@ -500,6 +493,88 @@
       <div class="fnote">Token price = mid of best bid/ask on Delta. Gap = token − spot gold. Tokens trade 24/7; spot gold does not.</div>`;
   }
   setInterval(() => { if (!document.hidden) renderTokens(); }, 10000);
+
+  // ======================= TRADE ALERTS =======================
+  const liveGaps = {};
+  let goldNow = null, tradeData = { open: [], closed: [] };
+  const tradesEl = document.getElementById("trades");
+  window.addEventListener("squawk-msg", (ev) => {
+    const m = ev.detail || {};
+    if (m.type === "tick" && Number.isFinite(m.price)) { goldNow = m.price; renderTradeCards(); }
+    if (m.type === "trade") { showTradePopup(m); loadTrades(); }
+  });
+  const f2 = (v) => (v === null || v === undefined || !Number.isFinite(+v) ? "—" : (+v).toFixed(2));
+  async function loadTrades() {
+    try { tradeData = await api("/api/trades"); if (tradeData.gold && goldNow === null) goldNow = tradeData.gold.price; } catch { return; }
+    renderTradeCards();
+  }
+  function levelsTable(t, useLive) {
+    const g = (sym, fixed) => (useLive && Number.isFinite(liveGaps[sym]) ? liveGaps[sym] : fixed?.gap ?? null);
+    const row = (name, gap) => gap === null ? `<tr><td>${name}</td><td colspan="3" class="muted">gap unavailable</td></tr>` :
+      `<tr><td>${name}<small>${name === "XAUUSD" ? "" : ` ${gap >= 0 ? "+" : ""}${f2(gap)}`}</small></td><td>${f2(t.entry + gap)}</td><td>${f2(t.sl + gap)}</td><td>${t.tp ? f2(t.tp + gap) : "—"}</td></tr>`;
+    return `<table class="tlv"><tr><th></th><th>Entry</th><th>Stop</th><th>Target</th></tr>${row("XAUUSD", 0)}${row("PAXGUSD", g("PAXGUSD", t.paxg))}${row("XAUTUSD", g("XAUTUSD", t.xaut))}</table>`;
+  }
+  function renderTradeCards() {
+    if (!tradesEl) return;
+    const open = tradeData.open || [];
+    const recent = (tradeData.closed || []).slice(0, 4);
+    tradesEl.innerHTML = open.map((t) => {
+      const pnl = t.status === "ACTIVE" && goldNow !== null ? (goldNow - t.entry) * (t.side === "LONG" ? 1 : -1) : null;
+      return `<div class="tcard ${t.side}">
+        <div class="thead"><span class="tside">${t.side === "LONG" ? "▲ LONG" : "▼ SHORT"} GOLD</span>
+          <span class="tstat ${t.status}">${t.status === "PENDING" ? `Pending · waits for ${f2(t.entry)}` : "Active"}</span>
+          ${pnl !== null ? `<span class="tpnl ${pnl >= 0 ? "up" : "down"}">${pnl >= 0 ? "+" : "−"}$${f2(Math.abs(pnl))}</span>` : ""}</div>
+        ${levelsTable(t, true)}
+        <div class="tfoot">${t.rr ? `R:R 1:${t.rr} · ` : ""}risk $${f2(t.risk)} · ${ago(t.ts)}${t.note ? ` · ${esc(t.note)}` : ""}</div>
+        <div class="tnote">PAXG/XAUT levels follow the live gap to gold.</div>
+      </div>`;
+    }).join("") + (recent.length ? `<div class="trecent">Recent: ${recent.map((t) => `<span class="${(t.result ?? 0) >= 0 ? "up" : "down"}">${t.side === "LONG" ? "▲" : "▼"} ${t.result === null ? esc(t.status) : (t.result >= 0 ? "+" : "−") + "$" + f2(Math.abs(t.result))}</span>`).join(" · ")}</div>` : "");
+  }
+  setInterval(() => { if (!document.hidden) loadTrades(); }, 20000);
+
+  // ----- ring sound (Web Audio; unlocked by the first tap anywhere on the page) -----
+  let actx = null;
+  const unlockAudio = () => { try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); if (actx.state === "suspended") actx.resume(); } catch {} };
+  ["pointerdown", "keydown", "touchstart"].forEach((e) => document.addEventListener(e, unlockAudio, { passive: true }));
+  function ring(kind) {
+    if (!actx) return;
+    const tone = (freq, t0, dur, vol = 0.25) => {
+      const o = actx.createOscillator(), g = actx.createGain();
+      o.type = "sine"; o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(vol, t0 + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      o.connect(g).connect(actx.destination); o.start(t0); o.stop(t0 + dur + 0.05);
+    };
+    const t = actx.currentTime + 0.05;
+    if (kind === "NEW" || kind === "TRIGGERED") {
+      for (let i = 0; i < 3; i++) { tone(988, t + i * 0.7, 0.45); tone(1319, t + i * 0.7 + 0.18, 0.45); }
+    } else if (kind === "TP_HIT") { [784, 988, 1175, 1568].forEach((f, i) => tone(f, t + i * 0.14, 0.4)); }
+    else if (kind === "SL_HIT") { [880, 698, 523].forEach((f, i) => tone(f, t + i * 0.22, 0.5)); }
+    else tone(880, t, 0.4, 0.18);
+  }
+
+  // ----- popup -----
+  const pop = document.createElement("div");
+  pop.className = "tpop"; pop.style.display = "none";
+  document.body.appendChild(pop);
+  function showTradePopup(m) {
+    const t = m.trade, big = ["NEW", "TRIGGERED", "TP_HIT", "SL_HIT", "CLOSED", "BREAKEVEN"].includes(m.kind);
+    const tone = m.kind === "TP_HIT" ? "win" : m.kind === "SL_HIT" ? "loss" : t.side === "LONG" ? "long" : "short";
+    pop.innerHTML = `<div class="tbox ${tone} ${big ? "" : "small"}">
+      <div class="tkind">${esc(m.kind === "NEW" ? "TRADE ALERT" : m.head)}</div>
+      ${m.kind === "NEW" ? `<div class="tbig">${t.side === "LONG" ? "▲ LONG GOLD" : "▼ SHORT GOLD"}</div>
+        <div class="tsub">${t.status === "PENDING" ? `Pending — triggers at ${f2(t.entry)}` : "Market entry — active now"}</div>` : ""}
+      ${["NEW", "TRIGGERED", "BE", "SL_MOVED", "TP_MOVED"].includes(m.kind) ? levelsTable(t, false) : ""}
+      ${["TP_HIT", "SL_HIT", "CLOSED", "BREAKEVEN"].includes(m.kind) ? `<div class="tsub">Entry ${f2(t.entry)} → ${f2(t.close_price)} (XAUUSD)</div>` : ""}
+      ${t.note && m.kind === "NEW" ? `<div class="tsub">📝 ${esc(t.note)}</div>` : ""}
+      ${t.rr && m.kind === "NEW" ? `<div class="tsub">Risk $${f2(t.risk)} · R:R 1:${t.rr}</div>` : ""}
+      <button class="tok-btn">Got it</button>
+      <div class="tdisc">Informational alert · not financial advice</div></div>`;
+    pop.style.display = "flex";
+    pop.querySelector(".tok-btn").onclick = () => (pop.style.display = "none");
+    ring(m.kind);
+    if (m.speak && window.squawkSayAlert && window.squawkActive && window.squawkActive()) setTimeout(() => window.squawkSayAlert(m.speak), m.kind === "NEW" ? 2200 : 800);
+    if (navigator.vibrate) try { navigator.vibrate(m.kind === "NEW" ? [300, 150, 300, 150, 300] : 200); } catch {}
+  }
   const EFFECT = { SUPPORTIVE: ["▲", "Supportive", "f-sup"], HEADWIND: ["▼", "Headwind", "f-head"], NEUTRAL: ["•", "Neutral", "f-neu"], UNAVAILABLE: ["?", "Unavailable", "f-na"] };
   function countdown(ts) { const m = Math.max(0, Math.round((ts - Date.now()) / 60000)); return m < 60 ? `in ${m}m` : `in ${Math.floor(m / 60)}h ${m % 60}m`; }
   async function renderRails() {
@@ -508,7 +583,7 @@
     try { d = await api("/api/rails"); } catch { return; }
     if (railL) railL.innerHTML = `
       <div class="rhead">Most important now <span>last 24h · ranked</span></div>
-      ${d.top.length ? d.top.map((s) => `
+      ${d.top.length ? d.top.slice(0, 8).map((s) => `
         <a class="rnews sev${s.severity}" href="#" data-open="${s.id}">
           <div class="rtop">${s.gold_bias === "BULLISH" ? `<span class="rb up">▲ GOLD BULLISH</span>` : `<span class="rb down">▼ GOLD BEARISH</span>`}
             <span class="rconf">${esc((s.gold_conf || "").toLowerCase())} conf</span><span class="rsev">S${s.severity}</span></div>
@@ -525,10 +600,11 @@
         ${f.next ? `<div class="fnext"><div class="k">Next high-impact release</div><b>${esc(f.next.name)}</b><div>${tIST(f.next.ts, { day: "2-digit", month: "short" })} IST · ${countdown(f.next.ts)}</div>
           <div class="muted">Consensus ${esc(f.next.consensus ?? "Unavailable")} · previous ${esc(f.next.previous || "—")}</div></div>` : ""}
         ${f.list.map((x) => { const [ic, lab, cls] = EFFECT[x.effect];
-          return `<div class="fac ${cls}"><div class="frow"><span class="fname">${esc(x.name)}</span><span class="feff">${ic} ${lab}</span></div>
-            <div class="fread">${esc(x.reading)}</div><div class="fwhy">${esc(x.why)}</div><div class="fsrc">${esc(x.source)}</div></div>`; }).join("")}`;
+          return `<div class="fac ${cls}" tabindex="0"><div class="frow"><span class="fname">${esc(x.name)}</span><span class="feff">${ic} ${lab}</span></div>
+            <div class="fread">${esc(x.reading)}</div><div class="fmore"><div class="fwhy">${esc(x.why)}</div><div class="fsrc">${esc(x.source)}</div></div></div>`; }).join("")}`;
     }
   }
+  railR?.addEventListener("click", (e) => { const f = e.target.closest(".fac"); if (f) f.classList.toggle("open"); });
   [railL, railR].forEach((r) => r && r.addEventListener("click", (e) => {
     const a = e.target.closest("[data-open]");
     if (!a) return;
@@ -545,5 +621,6 @@
     render();
     renderRails();
     renderTokens();
+    loadTrades();
   })();
 })();

@@ -40,7 +40,8 @@ export default {
       // Admin-only for every method: settings, status, config, manual data, Telegram tools.
       const adminPaths = ["/api/settings", "/api/status", "/api/config", "/api/actual", "/api/journal",
         "/api/telegram/chats", "/api/run", "/api/telegram/test"];
-      if (adminPaths.includes(path)) {
+      const adminWrite = (path === "/api/trades" && request.method === "POST") || path === "/api/trades/update";
+      if (adminPaths.includes(path) || adminWrite) {
         if (!env.ADMIN_KEY) return json({ error: "Set the ADMIN_KEY secret in Cloudflare to enable admin actions." }, 403);
         if (request.headers.get("X-Admin-Key") !== env.ADMIN_KEY) return json({ error: "Wrong admin key" }, 401);
       }
@@ -53,6 +54,13 @@ export default {
       if (path === "/api/run") { const log = await runTick(env); return json({ ok: true, log }); }
       if (path === "/api/config") return json(configFlags(env));
       if (path === "/api/tokens") return tokens(env, ctx);
+      if (path === "/api/trades" && request.method === "POST") {
+        // attach live token prices so PAXG/XAUT levels use the gap at this exact moment
+        const b = await request.json().catch(() => ({}));
+        const q = await Promise.allSettled(DELTA_SYMBOLS.map((s) => fetchDelta(env, s)));
+        b.tokens = Object.fromEntries(DELTA_SYMBOLS.map((s, i) => [s, q[i].status === "fulfilled" ? q[i].value.price : null]));
+        return intelStub(env).fetch("https://intel/api/trades", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) });
+      }
       return intelStub(env).fetch(request);
     }
 
@@ -244,6 +252,7 @@ export class SquawkHub extends DurableObject {
     if (path === "/internal/announce" && method === "POST") {
       const b = await request.json().catch(() => ({}));
       if (b.alert) this.broadcast({ type: "intel_alert", ...b.alert, ts: Date.now() });
+      if (b.trade) this.broadcast({ type: "trade", ...b.trade, speak: b.tradeSpeak || null });
       if (b.speak) this.broadcast({ type: "tick", symbol: "XAUUSD", price: null, event: "intel", text: String(b.speak).slice(0, 300), ts: Date.now(), intel: true });
       return json({ ok: true });
     }

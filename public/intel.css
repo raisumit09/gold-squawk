@@ -137,3 +137,46 @@ table.ical{width:100%;border-collapse:collapse;font-size:13px}
 .gref{font-size:11px;color:var(--muted);margin-top:4px;line-height:1.45}
 .gref.bad{color:#fbbf24}
 .gap.prem .gv{color:#e0b84b}.gap.disc .gv{color:#93c5fd}
+
+/* ---------- factors: compact, tap to expand ---------- */
+.fac{cursor:pointer;padding:8px 12px}
+.fac .fmore{display:none}
+.fac.open .fmore{display:block}
+.fread{font-size:12px;color:#cbd5e1}
+
+/* ---------- trade cards (under the price) ---------- */
+.tcard{background:var(--panel);border:1px solid var(--line);border-left:5px solid #64748b;border-radius:16px;padding:14px;margin-top:12px}
+.tcard.LONG{border-left-color:#16a34a;background:linear-gradient(90deg,#0d1f15,var(--panel) 40%)}
+.tcard.SHORT{border-left-color:#dc2626;background:linear-gradient(90deg,#221012,var(--panel) 40%)}
+.thead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.tside{font-weight:900;font-size:17px;letter-spacing:.05em}
+.tcard.LONG .tside{color:#4ade80}.tcard.SHORT .tside{color:#f87171}
+.tstat{font-size:11px;font-weight:800;padding:3px 8px;border-radius:999px;background:#0c2340;color:#93c5fd;letter-spacing:.04em}
+.tstat.PENDING{background:#2a1d0a;color:#fbbf24}
+.tpnl{margin-left:auto;font-weight:800;font-size:17px;font-variant-numeric:tabular-nums}
+.tlv{width:100%;border-collapse:collapse;margin-top:10px;font-variant-numeric:tabular-nums}
+.tlv th{text-align:right;font-size:11px;color:var(--muted);font-weight:600;padding:3px 0}
+.tlv th:first-child{text-align:left}
+.tlv td{text-align:right;padding:5px 0;font-size:15px;font-weight:700;border-top:1px solid var(--line)}
+.tlv td:first-child{text-align:left;font-size:12px;color:var(--muted);font-weight:600}
+.tlv td small{color:#64748b;font-weight:500;margin-left:4px}
+.tfoot{font-size:12px;color:#cbd5e1;margin-top:8px}
+.tnote{font-size:11px;color:var(--muted);margin-top:2px}
+.trecent{font-size:12px;color:var(--muted);margin-top:10px;text-align:center}
+.trecent .up{color:#4ade80}.trecent .down{color:#f87171}
+
+/* ---------- trade popup ---------- */
+.tpop{position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:18px}
+.tbox{width:100%;max-width:440px;background:#14171c;border:2px solid #334155;border-radius:20px;padding:22px;text-align:center;
+  box-shadow:0 20px 60px rgba(0,0,0,.6);animation:tpop .25s ease-out}
+@keyframes tpop{from{transform:scale(.92);opacity:0}to{transform:none;opacity:1}}
+.tbox.long{border-color:#16a34a}.tbox.short{border-color:#dc2626}.tbox.win{border-color:#16a34a}.tbox.loss{border-color:#dc2626}
+.tkind{font-size:13px;font-weight:800;letter-spacing:.14em;color:var(--gold)}
+.tbig{font-size:34px;font-weight:900;letter-spacing:.04em;margin:8px 0 2px}
+.tbox.long .tbig{color:#4ade80}.tbox.short .tbig{color:#f87171}
+.tbox.win .tkind{color:#4ade80}.tbox.loss .tkind{color:#f87171}
+.tbox.small .tkind{font-size:16px}
+.tsub{color:#cbd5e1;font-size:14px;margin-top:6px}
+.tbox .tlv{margin:14px 0 4px}
+.tok-btn{margin-top:16px;width:100%;padding:16px;border-radius:14px;border:none;background:var(--gold);color:#111;font:800 16px inherit;letter-spacing:.06em;cursor:pointer}
+.tdisc{font-size:11px;color:var(--muted);margin-top:10px}

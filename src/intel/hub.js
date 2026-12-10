@@ -8,7 +8,7 @@ import {
   impactScore, confidenceScore, freshnessScore, severityOf,
 } from "./rules.js";
 import { assess, lookup, spokenEvent, fmtValue } from "./calendar.js";
-import { DEFAULT_FEEDS, DEFAULT_NEWS_QUERIES, DEFAULT_GDELT_QUERIES } from "./sources.js";
+import { DEFAULT_FEEDS, DEFAULT_NEWS_QUERIES, DEFAULT_GDELT_QUERIES, sendTelegram } from "./sources.js";
 import { tokens, jaccard, urlKey, istDay, istHHMM, hhmmToMin, istParts, inQuietHours, escapeHtml, clampWords } from "./text.js";
 
 const H = 3600e3, MIN = 60e3, DAY = 24 * H;
@@ -67,6 +67,10 @@ export class IntelHub extends DurableObject {
       CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, ref TEXT,
         severity INTEGER, category TEXT, title TEXT, tg TEXT, speak TEXT, sent INTEGER DEFAULT 0, link TEXT);
       CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+      CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, side TEXT, entry REAL, sl REAL, tp REAL,
+        note TEXT, status TEXT, created_price REAL, gap_paxg REAL, gap_xaut REAL, triggered_at INTEGER, closed_at INTEGER,
+        close_price REAL, result REAL, sl_orig REAL, updated INTEGER);
+      CREATE INDEX IF NOT EXISTS tr_status ON trades(status);
     `);
   }
 
@@ -133,6 +137,10 @@ export class IntelHub extends DurableObject {
           return json(this.settings());
         case "/api/actual": return json(this.recordActual({ ...body, source: "Manual entry", manual: true }, now));
         case "/api/journal": return json(this.journal(body));
+        case "/api/trades":
+          if (request.method === "POST") return json(this.createTrade(body, now));
+          return json(this.listTrades(now));
+        case "/api/trades/update": return json(this.updateTrade(body, now));
         case "/api/alerts": return json(this.q("SELECT id, ts, kind, ref, severity, title, link FROM alerts ORDER BY ts DESC LIMIT 30"));
         default: return json({ error: "not found" }, 404);
       }
@@ -434,7 +442,166 @@ export class IntelHub extends DurableObject {
   recordTick(symbol, price, ts, source) {
     const p = Number(price);
     if (!Number.isFinite(p) || p <= 0) return;
-    this.run("INSERT INTO ticks(ts, symbol, price, source) VALUES(?,?,?,?)", ts, String(symbol).toUpperCase(), p, source);
+    const sym = String(symbol).toUpperCase();
+    this.run("INSERT INTO ticks(ts, symbol, price, source) VALUES(?,?,?,?)", ts, sym, p, source);
+    if (sym === GOLD && source !== "Simulated") this.checkTrades(p, ts);
+  }
+
+  // ======================= TRADE ALERTS =======================
+  // All levels are XAUUSD. PAXG/XAUT levels = XAUUSD level + that token's gap to gold (token − gold).
+  tradeOut(t, now) {
+    const conv = (gap) => (gap === null || gap === undefined ? null : {
+      gap: +gap.toFixed(2), entry: +(t.entry + gap).toFixed(2), sl: +(t.sl + gap).toFixed(2), tp: t.tp ? +(t.tp + gap).toFixed(2) : null });
+    const risk = Math.abs(t.entry - t.sl), reward = t.tp ? Math.abs(t.tp - t.entry) : null;
+    return { ...t, risk: +risk.toFixed(2), reward: reward === null ? null : +reward.toFixed(2),
+      rr: reward === null || !risk ? null : +(reward / risk).toFixed(2), paxg: conv(t.gap_paxg), xaut: conv(t.gap_xaut) };
+  }
+
+  listTrades(now) {
+    const open = this.q("SELECT * FROM trades WHERE status IN ('PENDING','ACTIVE') ORDER BY ts DESC").map((t) => this.tradeOut(t, now));
+    const closed = this.q("SELECT * FROM trades WHERE status NOT IN ('PENDING','ACTIVE') AND ts>? ORDER BY COALESCE(closed_at, ts) DESC LIMIT 15", now - 14 * DAY)
+      .map((t) => this.tradeOut(t, now));
+    const gold = this.lastPrice(GOLD);
+    return { now, open, closed, gold: gold ? { price: gold.price, ts: gold.ts } : null };
+  }
+
+  createTrade(b, now) {
+    const side = String(b.side || "").toUpperCase();
+    const entry = +b.entry, sl = +b.sl, tp = b.tp === "" || b.tp === null || b.tp === undefined ? null : +b.tp;
+    if (!["LONG", "SHORT"].includes(side)) return { ok: false, error: "Choose LONG or SHORT." };
+    if (!(entry > 0)) return { ok: false, error: "Entry price is required." };
+    if (!(sl > 0)) return { ok: false, error: "Stop loss is required." };
+    if (tp !== null && !(tp > 0)) return { ok: false, error: "Take profit must be a price (or leave it empty)." };
+    if (side === "LONG" && !(sl < entry)) return { ok: false, error: "For a LONG, stop loss must be BELOW entry." };
+    if (side === "SHORT" && !(sl > entry)) return { ok: false, error: "For a SHORT, stop loss must be ABOVE entry." };
+    if (tp !== null && side === "LONG" && !(tp > entry)) return { ok: false, error: "For a LONG, take profit must be ABOVE entry." };
+    if (tp !== null && side === "SHORT" && !(tp < entry)) return { ok: false, error: "For a SHORT, take profit must be BELOW entry." };
+    const gold = this.lastPrice(GOLD);
+    const cur = gold && now - gold.ts < 10 * MIN ? gold.price : null;
+    // Token gaps: live prices sent by the Worker, else the latest stored minute prices.
+    const gapOf = (sym) => {
+      const live = Number(b.tokens?.[sym]);
+      const tok = Number.isFinite(live) && live > 0 ? live : this.lastPrice(sym)?.price;
+      return tok && gold ? +(tok - gold.price).toFixed(2) : null;
+    };
+    const market = cur === null || Math.abs(cur - entry) <= Math.max(0.5, entry * 0.0002);
+    const row = this.one(`INSERT INTO trades(ts, side, entry, sl, tp, note, status, created_price, gap_paxg, gap_xaut, triggered_at, sl_orig, updated)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *`, now, side, entry, sl, tp, String(b.note || "").slice(0, 200),
+      market ? "ACTIVE" : "PENDING", cur, gapOf("PAXGUSD"), gapOf("XAUTUSD"), market ? now : null, sl, now);
+    const t = this.tradeOut(row, now);
+    this.notifyTrade("NEW", t, now);
+    return { ok: true, trade: t };
+  }
+
+  updateTrade(b, now) {
+    const t0 = this.one("SELECT * FROM trades WHERE id=?", +b.id);
+    if (!t0) return { ok: false, error: "Trade not found." };
+    const open = ["PENDING", "ACTIVE"].includes(t0.status);
+    if (!open) return { ok: false, error: "Trade is already closed." };
+    const gold = this.lastPrice(GOLD);
+    const dir = t0.side === "LONG" ? 1 : -1;
+    switch (b.action) {
+      case "cancel":
+        this.run("UPDATE trades SET status='CANCELLED', closed_at=?, updated=? WHERE id=?", now, now, t0.id);
+        this.notifyTrade("CANCELLED", this.tradeOut(this.one("SELECT * FROM trades WHERE id=?", t0.id), now), now);
+        break;
+      case "close": {
+        const px = +b.price > 0 ? +b.price : gold?.price;
+        if (!px) return { ok: false, error: "No live gold price — enter the close price." };
+        if (t0.status === "PENDING") return { ok: false, error: "Trade never triggered — use Cancel." };
+        const res = +((px - t0.entry) * dir).toFixed(2);
+        this.run("UPDATE trades SET status='CLOSED', closed_at=?, close_price=?, result=?, updated=? WHERE id=?", now, px, res, now, t0.id);
+        this.notifyTrade("CLOSED", this.tradeOut(this.one("SELECT * FROM trades WHERE id=?", t0.id), now), now);
+        break;
+      }
+      case "be": case "sl": {
+        const nsl = b.action === "be" ? t0.entry : +b.price;
+        if (!(nsl > 0)) return { ok: false, error: "Enter the new stop price." };
+        if (gold && (dir === 1 ? nsl >= gold.price : nsl <= gold.price) && t0.status === "ACTIVE")
+          return { ok: false, error: `That stop is already beyond the current price (${gold.price}).` };
+        this.run("UPDATE trades SET sl=?, updated=? WHERE id=?", nsl, now, t0.id);
+        this.notifyTrade(b.action === "be" ? "BE" : "SL_MOVED", this.tradeOut(this.one("SELECT * FROM trades WHERE id=?", t0.id), now), now);
+        break;
+      }
+      case "tp": {
+        const ntp = b.price === "" || b.price === null ? null : +b.price;
+        if (ntp !== null && (dir === 1 ? ntp <= t0.entry : ntp >= t0.entry)) return { ok: false, error: "Take profit is on the wrong side of entry." };
+        this.run("UPDATE trades SET tp=?, updated=? WHERE id=?", ntp, now, t0.id);
+        this.notifyTrade("TP_MOVED", this.tradeOut(this.one("SELECT * FROM trades WHERE id=?", t0.id), now), now);
+        break;
+      }
+      default: return { ok: false, error: "Unknown action." };
+    }
+    return { ok: true, trade: this.tradeOut(this.one("SELECT * FROM trades WHERE id=?", t0.id), now) };
+  }
+
+  // Runs on every live XAUUSD tick: trigger pending entries, detect TP / SL.
+  checkTrades(price, ts) {
+    const now = Date.now();
+    for (const t of this.q("SELECT * FROM trades WHERE status IN ('PENDING','ACTIVE')")) {
+      if (t.status === "PENDING") {
+        const fromAbove = (t.created_price ?? price) > t.entry;
+        if (fromAbove ? price <= t.entry : price >= t.entry) {
+          this.run("UPDATE trades SET status='ACTIVE', triggered_at=?, updated=? WHERE id=?", ts, now, t.id);
+          this.notifyTrade("TRIGGERED", this.tradeOut({ ...t, status: "ACTIVE", triggered_at: ts }, now), now, price);
+        }
+        continue;
+      }
+      const long = t.side === "LONG";
+      const slHit = long ? price <= t.sl : price >= t.sl;
+      const tpHit = t.tp !== null && (long ? price >= t.tp : price <= t.tp);
+      if (slHit || tpHit) {
+        const lvl = slHit ? t.sl : t.tp;
+        const res = +((lvl - t.entry) * (long ? 1 : -1)).toFixed(2);
+        const status = slHit ? (Math.abs(t.sl - t.entry) < 0.01 ? "BREAKEVEN" : "SL_HIT") : "TP_HIT";
+        this.run("UPDATE trades SET status=?, closed_at=?, close_price=?, result=?, updated=? WHERE id=?", status, ts, lvl, res, now, t.id);
+        this.notifyTrade(status, this.tradeOut({ ...t, status, close_price: lvl, result: res, closed_at: ts }, now), now, price);
+      }
+    }
+  }
+
+  notifyTrade(kind, t, now, price = null) {
+    const f = (v) => (v === null || v === undefined ? "—" : Number(v).toFixed(2));
+    const side = t.side === "LONG" ? "LONG" : "SHORT";
+    const icon = { NEW: t.side === "LONG" ? "🟢" : "🔴", TRIGGERED: "⚡", TP_HIT: "✅", SL_HIT: "🛑", BREAKEVEN: "⚪", CLOSED: "🔒",
+      CANCELLED: "✖", BE: "🔧", SL_MOVED: "🔧", TP_MOVED: "🔧" }[kind] || "•";
+    const head = {
+      NEW: `TRADE ALERT · ${side} GOLD`, TRIGGERED: `ENTRY TRIGGERED · ${side} GOLD`, TP_HIT: `TAKE PROFIT HIT · ${side} +$${f(t.result)}`,
+      SL_HIT: `STOP LOSS HIT · ${side} −$${f(Math.abs(t.result))}`, BREAKEVEN: `STOPPED AT BREAKEVEN · ${side}`,
+      CLOSED: `CLOSED · ${side} ${t.result >= 0 ? "+" : "−"}$${f(Math.abs(t.result))}`, CANCELLED: `CANCELLED · ${side} trade #${t.id}`,
+      BE: `STOP MOVED TO BREAKEVEN · ${side}`, SL_MOVED: `STOP MOVED · ${side}`, TP_MOVED: `TARGET UPDATED · ${side}`,
+    }[kind];
+    const row = (name, e, s2, t2, gap) => `<code>${name.padEnd(8)}</code> Entry <b>${f(e)}</b> · SL <b>${f(s2)}</b>${t2 !== undefined ? ` · TP <b>${t2 === null ? "—" : f(t2)}</b>` : ""}${gap !== undefined && gap !== null ? ` <i>(gap ${gap >= 0 ? "+" : ""}${f(gap)})</i>` : ""}`;
+    const lines = [`${icon} <b>${escapeHtml(head)}</b>`];
+    if (["NEW", "TRIGGERED", "BE", "SL_MOVED", "TP_MOVED"].includes(kind)) {
+      if (kind === "NEW") lines.push(t.status === "PENDING" ? `Pending — triggers when gold reaches <b>${f(t.entry)}</b>${t.created_price ? ` (now ${f(t.created_price)})` : ""}` : "Market entry — active now");
+      lines.push(row("XAUUSD", t.entry, t.sl, t.tp));
+      if (t.paxg) lines.push(row("PAXGUSD", t.paxg.entry, t.paxg.sl, t.paxg.tp, t.paxg.gap));
+      if (t.xaut) lines.push(row("XAUTUSD", t.xaut.entry, t.xaut.sl, t.xaut.tp, t.xaut.gap));
+      lines.push(`Risk $${f(t.risk)}${t.reward !== null ? ` · Reward $${f(t.reward)} · R:R 1:${t.rr}` : ""}`);
+      if (t.note && kind === "NEW") lines.push(`📝 ${escapeHtml(t.note)}`);
+    } else if (t.close_price) {
+      lines.push(`Entry ${f(t.entry)} → ${f(t.close_price)} (XAUUSD)`);
+    }
+    lines.push(`<i>Trade #${t.id} · ${istHHMM(now)} IST · Not financial advice.</i>`);
+    const sp = (v) => spokenPrice(v);
+    const sideW = side.toLowerCase();
+    const speak = {
+      NEW: `Trade alert. ${sideW} gold. Entry ${sp(t.entry)}. Stop ${sp(t.sl)}.${t.tp ? ` Target ${sp(t.tp)}.` : ""}${t.status === "PENDING" ? " Pending." : ""}`,
+      TRIGGERED: `Entry triggered. ${sideW} gold at ${sp(t.entry)}.`, TP_HIT: `Target hit. ${sideW} gold, plus ${Math.round(t.result)} dollars.`,
+      SL_HIT: `Stop loss hit. ${sideW} gold.`, BREAKEVEN: `Stopped at breakeven.`, CLOSED: `Trade closed. ${sideW} gold.`,
+      CANCELLED: `${sideW} trade cancelled.`, BE: `Stop moved to breakeven.`, SL_MOVED: `Stop moved to ${sp(t.sl)}.`,
+      TP_MOVED: t.tp ? `Target moved to ${sp(t.tp)}.` : `Target removed.`,
+    }[kind];
+    const payload = { kind, head, trade: t, price, ts: now };
+    const env = this.env;
+    this.ctx.waitUntil((async () => {
+      try { await sendTelegram(env, lines.join("\n")); } catch (e) { this.sourceStatus({ key: "telegram", name: "Telegram delivery", ok: false, error: e.message }, Date.now()); }
+      try {
+        await env.HUB.get(env.HUB.idFromName("main")).fetch("https://squawk/internal/announce", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ trade: payload, tradeSpeak: speak }) });
+      } catch {}
+    })());
   }
   recordMacro(b, now) {
     if (b.done) { this.set("macro:last", now); return; }
@@ -764,4 +931,13 @@ function sessionName(now) {
   if (h >= 13 && h < 21) return "New York";
   if (h >= 7 && h < 13) return h < 12 ? "London" : "London / New York overlap";
   return "Asia";
+}
+
+// "3780.50" -> "37 80 point 5" (same style as the squawk)
+function spokenPrice(v) {
+  const s2 = Math.abs(Number(v)).toFixed(2);
+  const [ip, dec] = s2.split(".");
+  let w = ip;
+  if (ip.length === 4) { const hi = ip.slice(0, 2), lo = ip.slice(2); w = lo === "00" ? `${hi} hundred` : lo[0] === "0" ? `${hi} oh ${lo[1]}` : `${hi} ${lo}`; }
+  return dec[0] !== "0" ? `${w} point ${dec[0]}` : w;
 }

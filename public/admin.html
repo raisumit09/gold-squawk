@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<meta name="robots" content="noindex">
+<title>Trade Desk · Admin</title>
+<style>
+  :root{--bg:#0b0d10;--panel:#14171c;--line:#232830;--text:#e8eaed;--muted:#8a919c;--up:#22c55e;--down:#ef4444;--gold:#e0b84b}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;
+    padding:max(14px,env(safe-area-inset-top)) 14px 40px}
+  .wrap{max-width:560px;margin:0 auto}
+  header{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+  header b{font-size:15px;letter-spacing:.12em;color:var(--gold)}
+  header nav a{color:var(--muted);text-decoration:none;font-size:13px;margin-left:14px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:14px}
+  h2{margin:0 0 12px;font-size:12px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase}
+  .sides{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .side{padding:18px;border-radius:14px;border:2px solid var(--line);background:#0f1216;color:var(--muted);font:800 20px/1 inherit;letter-spacing:.08em;cursor:pointer}
+  .side.long.on{background:#0d2a18;border-color:#16a34a;color:#4ade80}
+  .side.short.on{background:#2a0f12;border-color:#dc2626;color:#f87171}
+  label{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;color:var(--muted);margin:14px 0 6px;letter-spacing:.04em}
+  label .req{color:#f87171}
+  input{width:100%;font:600 20px/1.2 inherit;color:var(--text);background:#0f1216;border:1px solid var(--line);border-radius:12px;padding:14px;
+    font-variant-numeric:tabular-nums}
+  input:focus{outline:none;border-color:var(--gold)}
+  input.note{font-size:15px;font-weight:400}
+  .live{font-size:12px;color:var(--gold);background:none;border:1px solid #3a3020;border-radius:999px;padding:4px 10px;cursor:pointer}
+  .preview{margin-top:14px;border-top:1px solid var(--line);padding-top:12px;font-variant-numeric:tabular-nums}
+  .preview table{width:100%;border-collapse:collapse;font-size:14px}
+  .preview th{text-align:left;color:var(--muted);font-weight:600;font-size:11px;padding:4px 0}
+  .preview td{padding:5px 0}
+  .preview td:first-child{color:var(--muted);font-size:12px}
+  .rr{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;margin-top:8px;color:#cbd5e1}
+  .err{color:#f87171;font-size:14px;min-height:20px;margin-top:10px}
+  .send{width:100%;margin-top:8px;padding:18px;border:none;border-radius:14px;font:800 18px/1 inherit;letter-spacing:.06em;cursor:pointer;
+    background:var(--gold);color:#111}
+  .send.long{background:#16a34a;color:#fff}.send.short{background:#dc2626;color:#fff}
+  .send.confirm{outline:3px solid #fff;outline-offset:-6px}
+  .send:disabled{opacity:.5}
+  .trade{border:1px solid var(--line);border-left:4px solid #64748b;border-radius:12px;padding:12px;margin-bottom:10px}
+  .trade.LONG{border-left-color:#16a34a}.trade.SHORT{border-left-color:#dc2626}
+  .trade .top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+  .trade .top b{font-size:15px}
+  .tag{font-size:11px;font-weight:800;padding:3px 8px;border-radius:999px;background:#1b1f26;color:#cbd5e1;letter-spacing:.05em}
+  .tag.ACTIVE{background:#0c2340;color:#93c5fd}.tag.PENDING{background:#2a1d0a;color:#fbbf24}
+  .lv{font-size:13px;color:#cbd5e1;margin:6px 0;font-variant-numeric:tabular-nums}
+  .acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .acts button{flex:1 1 auto;padding:10px;border-radius:10px;border:1px solid var(--line);background:#1b1f26;color:var(--text);font:600 13px inherit;cursor:pointer}
+  .acts button.warn{border-color:#7f1d1d;color:#fca5a5}
+  .acts button.armed{background:#7f1d1d;color:#fff}
+  .inl{display:flex;gap:6px;margin-top:8px}
+  .inl input{font-size:16px;padding:10px}
+  .inl button{padding:10px 14px;border-radius:10px;border:none;background:var(--gold);color:#111;font-weight:700}
+  .res{display:flex;justify-content:space-between;font-size:13px;padding:7px 0;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+  .pos{color:var(--up)}.neg{color:var(--down)}.muted{color:var(--muted)}
+  .empty{color:var(--muted);font-size:14px;text-align:center;padding:10px}
+  .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#16a34a;color:#fff;padding:12px 18px;border-radius:12px;font-weight:700;display:none;z-index:9}
+  @media (min-width:900px){.wrap{max-width:980px;display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}header{grid-column:1/-1}#loginCard{grid-column:1/-1;max-width:480px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header><b>TRADE DESK</b><nav><a href="/">Squawk ↗</a><a href="/#admin">Settings</a></nav></header>
+
+  <div class="card" id="loginCard" style="display:none">
+    <h2>Admin sign-in</h2>
+    <input type="password" id="key" placeholder="ADMIN_KEY" autocomplete="current-password">
+    <div class="err" id="loginErr"></div>
+    <button class="send" id="loginBtn">Unlock</button>
+  </div>
+
+  <div id="desk" style="display:none">
+    <div class="card">
+      <h2>New trade alert</h2>
+      <div class="sides">
+        <button class="side long" data-side="LONG">LONG</button>
+        <button class="side short" data-side="SHORT">SHORT</button>
+      </div>
+      <label>Entry (XAUUSD) <span class="req">required</span> <button class="live" id="useLive">Live —</button></label>
+      <input id="entry" inputmode="decimal" placeholder="e.g. 3780.00">
+      <label>Stop loss (XAUUSD) <span class="req">required</span></label>
+      <input id="sl" inputmode="decimal" placeholder="e.g. 3772.00">
+      <label>Take profit (XAUUSD) <span>optional</span></label>
+      <input id="tp" inputmode="decimal" placeholder="leave empty for none">
+      <label>Note <span>optional</span></label>
+      <input id="note" class="note" maxlength="200" placeholder="e.g. Rejection at Asia high">
+      <div class="preview" id="preview"></div>
+      <div class="err" id="err"></div>
+      <button class="send" id="send" disabled>Choose LONG or SHORT</button>
+    </div>
+  </div>
+
+  <div id="lists" style="display:none">
+    <div class="card"><h2>Open trades</h2><div id="open"></div></div>
+    <div class="card"><h2>Recent results</h2><div id="closed"></div></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const f2 = (v) => (v === null || v === undefined || !Number.isFinite(+v) ? "—" : (+v).toFixed(2));
+  const KEY = "intel_admin";
+  const key = () => { try { return localStorage.getItem(KEY) || ""; } catch { return ""; } };
+  const setKey = (k) => { try { localStorage.setItem(KEY, k); } catch {} };
+  async function api(path, body) {
+    const r = await fetch(path, { method: body ? "POST" : "GET", headers: { "Content-Type": "application/json", "X-Admin-Key": key() },
+      body: body ? JSON.stringify(body) : undefined });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401) throw Object.assign(new Error(j.error || "Wrong admin key"), { auth: true });
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    return j;
+  }
+  const toast = (msg, bad) => { const t = $("toast"); t.textContent = msg; t.style.background = bad ? "#b91c1c" : "#16a34a"; t.style.display = "block"; setTimeout(() => (t.style.display = "none"), 3000); };
+
+  // ---------- sign in ----------
+  async function boot() {
+    if (!key()) return showLogin();
+    try { await api("/api/config"); } catch (e) { return showLogin(e.auth ? "Saved key no longer works." : e.message); }
+    $("loginCard").style.display = "none"; $("desk").style.display = ""; $("lists").style.display = "";
+    refreshLive(); loadTrades();
+    setInterval(refreshLive, 10000); setInterval(loadTrades, 15000);
+  }
+  function showLogin(msg) { $("loginCard").style.display = ""; $("loginErr").textContent = msg || ""; $("key").focus(); }
+  $("loginBtn").onclick = () => { setKey($("key").value.trim()); boot(); };
+  $("key").onkeydown = (e) => { if (e.key === "Enter") $("loginBtn").click(); };
+
+  // ---------- live gold + token gaps ----------
+  let live = { gold: null, gaps: {} };
+  async function refreshLive() {
+    try {
+      const d = await api("/api/tokens");
+      live.gold = d.gold;
+      for (const t of d.items || []) live.gaps[t.symbol] = Number.isFinite(t.gap) ? t.gap : null;
+      $("useLive").textContent = d.gold ? `Live ${f2(d.gold.price)} · use` : "No live price";
+      preview();
+    } catch {}
+  }
+  $("useLive").onclick = (e) => { e.preventDefault(); if (live.gold) { $("entry").value = f2(live.gold.price); preview(); } };
+
+  // ---------- form ----------
+  let side = null, armed = false;
+  document.querySelectorAll(".side").forEach((b) => b.onclick = () => {
+    side = b.dataset.side;
+    document.querySelectorAll(".side").forEach((x) => x.classList.toggle("on", x === b));
+    disarm(); preview();
+  });
+  ["entry", "sl", "tp"].forEach((id) => $(id).addEventListener("input", () => { disarm(); preview(); }));
+  const num = (id) => { const v = $(id).value.trim().replace(/,/g, ""); return v === "" ? null : parseFloat(v); };
+  function validate() {
+    const e = num("entry"), s = num("sl"), t = num("tp");
+    if (!side) return "Choose LONG or SHORT.";
+    if (!(e > 0)) return "Enter the entry price.";
+    if (!(s > 0)) return "Stop loss is required.";
+    if ($("tp").value.trim() && !(t > 0)) return "Take profit must be a number (or leave empty).";
+    if (side === "LONG" && s >= e) return "LONG: stop loss must be below entry.";
+    if (side === "SHORT" && s <= e) return "SHORT: stop loss must be above entry.";
+    if (t && side === "LONG" && t <= e) return "LONG: take profit must be above entry.";
+    if (t && side === "SHORT" && t >= e) return "SHORT: take profit must be below entry.";
+    return null;
+  }
+  function preview() {
+    const e = num("entry"), s = num("sl"), t = num("tp");
+    const err = validate();
+    $("err").textContent = side && $("entry").value && $("sl").value ? (err || "") : "";
+    const btn = $("send");
+    btn.disabled = !!err;
+    btn.className = "send" + (side ? " " + side.toLowerCase() : "") + (armed ? " confirm" : "");
+    btn.textContent = armed ? `Tap again to SEND ${side}` : side ? `Send ${side} alert` : "Choose LONG or SHORT";
+    if (!(e > 0)) { $("preview").innerHTML = ""; return; }
+    const row = (name, gap) => gap === null || gap === undefined ? `<tr><td>${name}</td><td colspan="3" class="muted">gap unavailable</td></tr>` :
+      `<tr><td>${name} <span class="muted">(${gap >= 0 ? "+" : ""}${f2(gap)})</span></td><td>${f2(e + gap)}</td><td>${s > 0 ? f2(s + gap) : "—"}</td><td>${t > 0 ? f2(t + gap) : "—"}</td></tr>`;
+    const risk = s > 0 ? Math.abs(e - s) : null, rew = t > 0 ? Math.abs(t - e) : null;
+    const dist = live.gold ? e - live.gold.price : null;
+    $("preview").innerHTML = `<table><tr><th></th><th>Entry</th><th>SL</th><th>TP</th></tr>
+        <tr><td>XAUUSD</td><td><b>${f2(e)}</b></td><td><b>${s > 0 ? f2(s) : "—"}</b></td><td><b>${t > 0 ? f2(t) : "—"}</b></td></tr>
+        ${row("PAXGUSD", live.gaps.PAXGUSD)}${row("XAUTUSD", live.gaps.XAUTUSD)}</table>
+      <div class="rr">${risk !== null ? `<span>Risk $${f2(risk)}</span>` : ""}${rew !== null ? `<span>Reward $${f2(rew)}</span>` : ""}
+        ${risk && rew ? `<span>R:R 1:${(rew / risk).toFixed(2)}</span>` : ""}
+        ${dist !== null ? `<span>${Math.abs(dist) <= Math.max(0.5, e * 0.0002) ? "Market entry (at live price)" : `Pending: ${f2(Math.abs(dist))} ${dist > 0 ? "above" : "below"} live`}</span>` : ""}</div>`;
+  }
+  function disarm() { armed = false; }
+  $("send").onclick = async () => {
+    if (validate()) return;
+    if (!armed) { armed = true; preview(); setTimeout(() => { if (armed) { armed = false; preview(); } }, 5000); return; }
+    armed = false;
+    const btn = $("send"); btn.disabled = true; btn.textContent = "Sending…";
+    try {
+      const r = await api("/api/trades", { side, entry: num("entry"), sl: num("sl"), tp: num("tp"), note: $("note").value.trim() });
+      if (!r.ok) throw new Error(r.error);
+      toast(`${side} alert sent ✓`);
+      ["entry", "sl", "tp", "note"].forEach((id) => ($(id).value = ""));
+      side = null; document.querySelectorAll(".side").forEach((x) => x.classList.remove("on"));
+      loadTrades();
+    } catch (e) { $("err").textContent = e.message; }
+    preview();
+  };
+
+  // ---------- open trades + actions ----------
+  async function loadTrades() {
+    let d;
+    try { d = await api("/api/trades"); } catch { return; }
+    const lv = (t) => `XAU ${f2(t.entry)} · SL ${f2(t.sl)}${t.tp ? ` · TP ${f2(t.tp)}` : ""}${t.sl_orig && Math.abs(t.sl_orig - t.sl) > 0.001 ? ` <span class="muted">(SL was ${f2(t.sl_orig)})</span>` : ""}`;
+    const pnl = (t) => { if (t.status !== "ACTIVE" || !d.gold) return ""; const p = (d.gold.price - t.entry) * (t.side === "LONG" ? 1 : -1);
+      return `<span class="${p >= 0 ? "pos" : "neg"}">${p >= 0 ? "+" : "−"}$${f2(Math.abs(p))}</span>`; };
+    $("open").innerHTML = d.open.length ? d.open.map((t) => `
+      <div class="trade ${t.side}" data-id="${t.id}">
+        <div class="top"><b>${t.side} #${t.id}</b><span><span class="tag ${t.status}">${t.status}</span> ${pnl(t)}</span></div>
+        <div class="lv">${lv(t)}</div>
+        ${t.note ? `<div class="lv muted">${esc(t.note)}</div>` : ""}
+        <div class="acts">
+          ${t.status === "ACTIVE" ? `<button data-a="be">Stop → breakeven</button>` : ""}
+          <button data-a="sl">Move SL</button><button data-a="tp">Edit TP</button>
+          ${t.status === "ACTIVE" ? `<button data-a="close" class="warn">Close now</button>` : ""}
+          <button data-a="cancel" class="warn">Cancel</button>
+        </div><div class="inlbox"></div>
+      </div>`).join("") : `<div class="empty">No open trades.</div>`;
+    $("closed").innerHTML = d.closed.length ? d.closed.map((t) => `<div class="res"><span>${t.side} #${t.id} <span class="muted">${esc(t.status.replace("_", " "))}</span></span>
+      <span class="${(t.result ?? 0) >= 0 ? "pos" : "neg"}">${t.result === null ? "—" : (t.result >= 0 ? "+" : "−") + "$" + f2(Math.abs(t.result))}</span></div>`).join("") : `<div class="empty">No closed trades yet.</div>`;
+  }
+  $("open").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-a]"); if (!b) return;
+    const card = b.closest(".trade"), id = +card.dataset.id, a = b.dataset.a;
+    if (a === "sl" || a === "tp") {
+      card.querySelector(".inlbox").innerHTML = `<div class="inl"><input inputmode="decimal" placeholder="${a === "sl" ? "New stop" : "New target (empty = none)"}"><button>Save</button></div>`;
+      const inp = card.querySelector(".inl input"); inp.focus();
+      card.querySelector(".inl button").onclick = () => act(id, a, inp.value.trim());
+      return;
+    }
+    if ((a === "close" || a === "cancel") && !b.classList.contains("armed")) {
+      b.classList.add("armed"); b.textContent = a === "close" ? "Tap to close at market" : "Tap to cancel";
+      setTimeout(() => loadTrades(), 4000); return;
+    }
+    act(id, a);
+  });
+  async function act(id, action, price) {
+    try {
+      const r = await api("/api/trades/update", { id, action, price: price === undefined ? undefined : price === "" ? null : parseFloat(price) });
+      if (!r.ok) throw new Error(r.error);
+      toast("Updated ✓ — alert sent");
+    } catch (e) { toast(e.message, true); }
+    loadTrades();
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

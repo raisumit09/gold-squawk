@@ -80,6 +80,23 @@ Without this, the snapshot uses FRED **daily closes**, labelled "Daily close (de
 
 ---
 
+## Trade Desk (admin): trade alerts
+
+Open **`https://YOUR-SITE.workers.dev/admin`** on your phone or laptop and sign in with your `ADMIN_KEY`.
+
+1. Tap **LONG** or **SHORT**.
+2. Enter **Entry** (tap "Live … · use" for the current price), **Stop loss** (required) and **Take profit** (optional), all in **XAUUSD**.
+3. The preview shows the **PAXGUSD / XAUTUSD** levels, converted with each token's live gap to gold, plus risk, reward and R:R.
+4. Tap **Send**, then tap again to confirm.
+
+Everyone on the squawk page gets a **popup + bell + spoken alert**, and Telegram receives the full levels.
+
+- **Pending vs market:** if the entry is away from the live price, the trade waits and fires **"Entry triggered"** when gold touches it.
+- **Automatic:** TP hit / SL hit / breakeven stop are detected from the live XAUUSD feed and alerted the same way.
+- **Manual:** *Stop → breakeven*, *Move SL*, *Edit TP*, *Close now*, *Cancel*. Every change is alerted.
+- On the squawk page, the active trade card shows live P/L, and PAXG/XAUT levels that follow the live gap.
+- The bell needs one tap on the page first (browser rule). START SQUAWK counts. Spoken alerts need START SQUAWK on.
+
 ## Using it
 - **Brief:** morning summary, market snapshot (each value shows its source, time and Live / Delayed status), today's calendar, top stories, what to watch.
 - **Calendar:** tap a row for the explanation (observed fact → surprise → transmission → bias → caveats). In admin mode you can type an actual, and record **your own bias before the release** (journal).

@@ -32,6 +32,8 @@
   .pill.ok{color:var(--up);border-color:#1d4d30}
   .pill.bad{color:var(--warn);border-color:#5a4214}
   .pill.dim{margin-left:auto}
+  .brand{font-size:13px;letter-spacing:.14em;color:var(--muted);margin-right:6px;font-weight:600}
+  .brand b{color:var(--gold);font-weight:800}
   .pill.fast{color:#ef4444;border-color:#5b2226}
   .pill.normal{color:#22c55e;border-color:#1d4d30}
   .pill.calm{color:#60a5fa;border-color:#1e3a5f}
@@ -78,6 +80,7 @@
 <main class="center">
 <div class="wrap">
   <div class="bar">
+    <span class="brand">GOLD <b>SQUAWK</b></span>
     <span id="connPill" class="pill bad">RECONNECTING</span>
     <span id="wakePill" class="pill">NORMAL</span>
     <span id="regimePill" class="pill" style="display:none"></span>
@@ -95,16 +98,18 @@
     <div class="spoken" id="spoken"></div>
   </div>
 
+  <div id="trades"></div>
   <button id="toggle">START SQUAWK</button>
 
   <details class="card fold" id="ctlFold">
-    <summary><h3>CONTROLS</h3></summary>
-    <label>Mode</label>
+    <summary><h3>VOICE &amp; LEVELS</h3></summary>
+    <div style="display:none">
     <select id="mode">
       <option value="stream">Lock-screen (works when locked)</option>
       <option value="browser">Browser voice (screen on, fastest)</option>
     </select>
     <div class="lat" id="modeNote"></div>
+    </div>
     <label>Key levels (comma-separated)</label>
     <input type="text" id="levels" inputmode="decimal" autocomplete="off" spellcheck="false">
     <label>Voice</label>
@@ -119,7 +124,7 @@
     <summary><h3>LIVE LOG</h3></summary>
     <div class="log" id="log"></div>
   </details>
-  <div class="foot">Keep this tab open with the screen on to hear callouts. Telegram covers you when the phone is locked.</div>
+
 </div>
 
 <div class="intel" id="intel"></div>
@@ -295,6 +300,9 @@
     u.onend = u.onerror = () => { if (!synth.pending) alertSpeaking = false; };
     setTimeout(() => synth.speak(u), alertSpeaking ? 0 : 60);
   }
+
+  window.squawkSayAlert = (t) => sayAlert(t);
+  window.squawkActive = () => active;
 
   function say(text, force) {
     if (alertSpeaking && synth && (synth.speaking || synth.pending)) return;
