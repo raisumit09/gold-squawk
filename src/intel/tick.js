@@ -1,7 +1,8 @@
 // Runs once a minute (Cloudflare Cron). Does all network I/O, then hands results
 // to IntelHub. Each step is isolated: one failing source never stops the rest.
 
-import { fetchFeed, fetchGoogleNews, fetchGdelt, fetchCalendar, fetchBls, fetchFred, sendTelegram, fetchTreasury, fetchDxyDaily } from "./sources.js";
+import { fetchFeed, fetchGoogleNews, fetchGdelt, fetchCalendar, fetchBls, fetchFred, sendTelegram, fetchTreasury, fetchDxyDaily,
+  fetchDelta, DELTA_SYMBOLS } from "./sources.js";
 import { scoreBatch, writeOverview } from "./ai.js";
 import { lookup, parseBls, parseFred, expectedBlsPeriod } from "./calendar.js";
 
@@ -60,6 +61,19 @@ export async function runTick(env, nowArg) {
       return (await hub(env, "/internal/ingest", { items })).added;
     }, log);
   }
+
+  // ---- 1b. Gold tokens on Delta Exchange India (history for the gap boxes) ----
+  await step(env, "delta", "Delta Exchange India (PAXG, XAUT)", async () => {
+    const res = await Promise.allSettled(DELTA_SYMBOLS.map((s) => fetchDelta(env, s)));
+    let n = 0;
+    for (const r of res) {
+      if (r.status !== "fulfilled" || !r.value.price) continue;
+      await hub(env, "/internal/tick", { symbol: r.value.symbol, price: r.value.price, ts: Date.now(), source: "Delta Exchange India" });
+      n++;
+    }
+    if (!n) throw new Error(res.map((r) => r.reason?.message).filter(Boolean).join(" | ") || "no prices");
+    return n;
+  }, log);
 
   // ---- 2. AI analysis of pending stories (one batch per minute) ----
   if (plan.pending?.length) {

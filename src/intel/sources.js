@@ -187,6 +187,21 @@ export async function fetchDxyDaily(env) {
   return Object.keys(j.rates || {}).sort().slice(-2).map((date) => ({ date, value: dxyFromRates(j.rates[date]) })).filter((x) => x.value);
 }
 
+// ---------- Delta Exchange India perpetuals (public, no key) ----------
+export const DELTA_SYMBOLS = ["PAXGUSD", "XAUTUSD"];
+export async function fetchDelta(env, symbol) {
+  const r = await xfetch(env, `https://api.india.delta.exchange/v2/tickers/${symbol}`, { timeout: 8000 }, "delta");
+  if (!r.ok) throw new Error(`Delta ${symbol}: HTTP ${r.status}`);
+  const j = await r.json();
+  const t = j.result || j;
+  const n = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
+  const bid = n(t.quotes?.best_bid), ask = n(t.quotes?.best_ask);
+  const mid = bid && ask ? (bid + ask) / 2 : null;
+  return { symbol, price: mid ?? n(t.close) ?? n(t.mark_price), last: n(t.close), mark: n(t.mark_price), spot: n(t.spot_price),
+    bid, ask, funding: n(t.funding_rate), chg24h: n(t.mark_change_24h ?? t.ltp_change_24h),
+    ts: t.timestamp ? Math.round(Number(t.timestamp) / 1000) : Date.now(), type: t.contract_type || "" };
+}
+
 // ---------- Telegram ----------
 export async function sendTelegram(env, text) {
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;

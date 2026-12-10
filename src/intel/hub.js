@@ -121,6 +121,7 @@ export class IntelHub extends DurableObject {
         // public API
         case "/api/brief": return json(this.brief(now));
         case "/api/rails": return json({ now, top: this.topStories(now, 12), factors: this.factors(now) });
+        case "/internal/gapctx": return json(this.gapContext(now));
         case "/api/news": return json(this.news(url.searchParams, now));
         case "/api/story": return json(this.story(+url.searchParams.get("id"), now));
         case "/api/calendar": return json(this.calendar(url.searchParams, now));
@@ -567,6 +568,23 @@ export class IntelHub extends DurableObject {
     for (const lv of st.levels || []) {
       const v = Number(lv.price ?? lv);
       if (Number.isFinite(v)) out.push({ kind: "level", text: `Your level ${v.toFixed(2)}${lv.note ? " — " + lv.note : ""} (user-entered)` });
+    }
+    return out;
+  }
+
+  // ---------- Gold-token gaps: token price minus spot gold (XAUUSD from the squawk feed) ----------
+  gapContext(now) {
+    const gold = this.lastPrice(GOLD);
+    const out = { gold: gold ? { price: gold.price, ts: gold.ts, source: gold.source } : null, symbols: {} };
+    for (const sym of ["PAXGUSD", "XAUTUSD"]) {
+      const rows = this.q(`SELECT t.ts, t.price,
+          (SELECT g.price FROM ticks g WHERE g.symbol=? AND g.ts<=t.ts AND g.ts>=t.ts-180000 ORDER BY g.ts DESC LIMIT 1) AS gold
+        FROM ticks t WHERE t.symbol=? AND t.ts>=? ORDER BY t.ts`, GOLD, sym, now - DAY);
+      const pts = rows.filter((r) => r.gold).map((r) => ({ ts: r.ts, gap: +(r.price - r.gold).toFixed(2), pct: +((r.price - r.gold) / r.gold * 100).toFixed(3) }));
+      const stat = (list) => list.length ? { n: list.length, avg: +(list.reduce((a, p) => a + p.gap, 0) / list.length).toFixed(2),
+        min: Math.min(...list.map((p) => p.gap)), max: Math.max(...list.map((p) => p.gap)) } : null;
+      out.symbols[sym] = { h1: stat(pts.filter((p) => p.ts >= now - H)), d1: stat(pts),
+        spark: pts.filter((p) => p.ts >= now - 2 * H).map((p) => [p.ts, p.gap]) };
     }
     return out;
   }

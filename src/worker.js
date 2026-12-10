@@ -12,7 +12,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { IntelHub } from "./intel/hub.js";
 import { runTick, intelStub } from "./intel/tick.js";
-import { xfetch, sendTelegram } from "./intel/sources.js";
+import { xfetch, sendTelegram, fetchDelta, DELTA_SYMBOLS } from "./intel/sources.js";
 
 export { IntelHub };
 
@@ -52,6 +52,7 @@ export default {
       }
       if (path === "/api/run") { const log = await runTick(env); return json({ ok: true, log }); }
       if (path === "/api/config") return json(configFlags(env));
+      if (path === "/api/tokens") return tokens(env, ctx);
       return intelStub(env).fetch(request);
     }
 
@@ -84,6 +85,30 @@ export default {
     ctx.waitUntil(runTick(env).catch((e) => console.log("tick failed", e?.stack || e)));
   },
 };
+
+// Live PAXG / XAUT quotes from Delta Exchange India + gap vs spot gold. Cached 5 s so many open tabs = few upstream calls.
+async function tokens(env, ctx) {
+  const cache = caches.default;
+  const key = new Request("https://cache.local/api/tokens");
+  const hit = await cache.match(key);
+  if (hit) return hit;
+  const [quotes, gctx] = await Promise.all([
+    Promise.allSettled(DELTA_SYMBOLS.map((s) => fetchDelta(env, s))),
+    intelStub(env).fetch("https://intel/internal/gapctx").then((r) => r.json()).catch(() => ({})),
+  ]);
+  const gold = gctx.gold || null;
+  const items = DELTA_SYMBOLS.map((sym, i) => {
+    const q = quotes[i];
+    if (q.status !== "fulfilled" || !q.value.price) return { symbol: sym, error: q.reason?.message || "Unavailable", ctx: gctx.symbols?.[sym] || null };
+    const v = q.value;
+    const gap = gold ? +(v.price - gold.price).toFixed(2) : null;
+    return { ...v, gap, gapPct: gold ? +((v.price - gold.price) / gold.price * 100).toFixed(3) : null, ctx: gctx.symbols?.[sym] || null };
+  });
+  const res = new Response(JSON.stringify({ now: Date.now(), gold, items, source: "Delta Exchange India (public API)" }), {
+    headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=5" } });
+  ctx.waitUntil(cache.put(key, res.clone()));
+  return res;
+}
 
 function configFlags(env) {
   return { ai: { gemini: !!env.GEMINI_API_KEY, groq: !!env.GROQ_API_KEY }, telegram: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID),

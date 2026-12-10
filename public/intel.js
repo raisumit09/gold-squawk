@@ -449,6 +449,57 @@
 
   // ---------- Side rails: top news (left) and Gold drivers (right) ----------
   const railL = document.getElementById("railL"), railR = document.getElementById("railR");
+  let tokBox = null, facBox = null;
+  if (railR) {
+    railR.innerHTML = `<div id="tokbox"></div><div id="facbox"></div>`;
+    tokBox = document.getElementById("tokbox"); facBox = document.getElementById("facbox");
+  }
+
+  // ---------- Gold tokens on Delta Exchange India: PAXG & XAUT vs spot gold ----------
+  const money = (v, dp = 2) => (v === null || v === undefined ? "—" : Number(v).toLocaleString("en-US", { minimumFractionDigits: dp, maximumFractionDigits: dp }));
+  const sgn = (v, dp = 2) => (v === null || v === undefined ? "—" : (v >= 0 ? "+" : "−") + "$" + Math.abs(v).toFixed(dp));
+  function spark(points) {
+    if (!points || points.length < 3) return `<div class="gs muted">Chart builds up over the next hour (1 point/min).</div>`;
+    const W = 280, Hh = 44, xs = points.map((p) => p[0]), ys = points.map((p) => p[1]);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(0, ...ys), y1 = Math.max(0, ...ys), span = y1 - y0 || 1;
+    const X = (x) => ((x - x0) / (x1 - x0 || 1)) * W, Y = (y) => Hh - ((y - y0) / span) * (Hh - 4) - 2;
+    const line = points.map((p) => `${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(" ");
+    return `<svg class="spark" viewBox="0 0 ${W} ${Hh}" preserveAspectRatio="none"><line x1="0" x2="${W}" y1="${Y(0)}" y2="${Y(0)}" class="zero"/>
+      <polyline points="${line}"/></svg><div class="gs muted">Gap over the last 2h · dashed line = no gap</div>`;
+  }
+  async function renderTokens() {
+    if (!tokBox) return;
+    let d;
+    try { d = await api("/api/tokens"); } catch (e) { tokBox.innerHTML = `<div class="rhead">Gold tokens</div><div class="empty">Delta prices unavailable: ${esc(e.message)}</div>`; return; }
+    const goldAge = d.gold ? (Date.now() - d.gold.ts) / 60000 : null;
+    const stale = goldAge === null || goldAge > 5;
+    const name = { PAXGUSD: "PAXG", XAUTUSD: "XAUT" };
+    tokBox.innerHTML = `
+      <div class="rhead">Gold tokens <span>Delta Exchange India · perpetuals</span></div>
+      <div class="tokgrid">${d.items.map((t) => t.error ? `<div class="tok"><div class="tk">${name[t.symbol]}/USD</div><div class="tv muted">Unavailable</div><div class="tm">${esc(t.error)}</div></div>` : `
+        <div class="tok"><div class="tk">${name[t.symbol]}/USD <span>perp</span></div>
+          <div class="tv">${money(t.price)}</div>
+          <div class="tm">${t.chg24h !== null ? `<span class="${t.chg24h >= 0 ? "up" : "down"}">${t.chg24h >= 0 ? "+" : ""}${t.chg24h.toFixed(2)}% 24h</span>` : ""}</div>
+          <div class="tm">bid ${money(t.bid)} · ask ${money(t.ask)}</div>
+          <div class="tm">mark ${money(t.mark)}${t.funding !== null ? ` · funding ${t.funding.toFixed(4)}%` : ""}</div></div>`).join("")}</div>
+      ${d.items.map((t) => {
+        if (t.error || t.gap === null) return `<div class="gap"><div class="gk">${name[t.symbol]} − Gold</div><div class="gv muted">Unavailable</div>
+          <div class="gs">${d.gold ? "" : "Needs a live XAUUSD price from the squawk feed."}</div></div>`;
+        const c = t.ctx || {}, h1 = c.h1, d1 = c.d1;
+        const outside = d1 && d1.n > 30 && (t.gap > d1.max || t.gap < d1.min);
+        return `<div class="gap ${t.gap >= 0 ? "prem" : "disc"}">
+          <div class="gk">${name[t.symbol]} − Gold <span>${t.gap >= 0 ? "premium" : "discount"}</span></div>
+          <div class="gv">${sgn(t.gap)} <small>(${t.gapPct >= 0 ? "+" : ""}${t.gapPct.toFixed(3)}%)</small></div>
+          ${outside ? `<div class="galert">⚠ Outside its 24h range — unusual gap</div>` : ""}
+          <div class="gs">${h1 ? `1h avg ${sgn(h1.avg)}` : "1h avg —"} · ${d1 ? `24h range ${sgn(d1.min)} … ${sgn(d1.max)}` : "24h range —"}</div>
+          ${spark(c.spark)}
+        </div>`;
+      }).join("")}
+      <div class="gref ${stale ? "bad" : ""}">Gold reference: ${d.gold ? `XAUUSD ${money(d.gold.price)} · ${esc(d.gold.source)} · ${ago(d.gold.ts)}` : "no live XAUUSD price yet"}
+        ${stale ? "<br>Gold price is not fresh (market closed or no alert) — gaps may be misleading." : ""}</div>
+      <div class="fnote">Token price = mid of best bid/ask on Delta. Gap = token − spot gold. Tokens trade 24/7; spot gold does not.</div>`;
+  }
+  setInterval(() => { if (!document.hidden) renderTokens(); }, 10000);
   const EFFECT = { SUPPORTIVE: ["▲", "Supportive", "f-sup"], HEADWIND: ["▼", "Headwind", "f-head"], NEUTRAL: ["•", "Neutral", "f-neu"], UNAVAILABLE: ["?", "Unavailable", "f-na"] };
   function countdown(ts) { const m = Math.max(0, Math.round((ts - Date.now()) / 60000)); return m < 60 ? `in ${m}m` : `in ${Math.floor(m / 60)}h ${m % 60}m`; }
   async function renderRails() {
@@ -467,7 +518,7 @@
         </a>`).join("") : `<div class="empty">No relevant stories in the last 24h yet.</div>`}`;
     if (railR) {
       const f = d.factors, c = f.counts;
-      railR.innerHTML = `
+      facBox.innerHTML = `
         <div class="rhead">What's moving Gold <span>live drivers</span></div>
         <div class="fbal"><span class="up">▲ ${c.SUPPORTIVE} supportive</span><span class="down">▼ ${c.HEADWIND} headwinds</span><span class="muted">• ${c.NEUTRAL} neutral</span></div>
         <div class="fnote">Factor balance from stored data — context, not a forecast or signal.</div>
@@ -493,5 +544,6 @@
     drawTabs();
     render();
     renderRails();
+    renderTokens();
   })();
 })();
