@@ -129,6 +129,28 @@ export async function fetchBls(env, seriesIds) {
   return r.json();
 }
 
+export async function fetchBlsV1(env, seriesIds) {
+  const r = await xfetch(env, "https://api.bls.gov/publicAPI/v1/timeseries/data/", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seriesid: seriesIds }),
+  }, "bls");
+  if (!r.ok) throw new Error(`BLS (no key): HTTP ${r.status}`);
+  const j = await r.json();
+  if (j.status && j.status !== "REQUEST_SUCCEEDED") throw new Error(`BLS (no key): ${(j.message || []).join(" ").slice(0, 160) || j.status}`);
+  return j;
+}
+
+// Find the FOMC statement published around `ts` on the Fed's press feed and return its page text.
+export async function fetchFomcStatement(env, ts) {
+  const r = await xfetch(env, "https://www.federalreserve.gov/feeds/press_all.xml", {}, "feed");
+  if (!r.ok) throw new Error(`Fed feed: HTTP ${r.status}`);
+  const items = parseRss(await r.text(), "official", "Federal Reserve");
+  const hit = items.find((i) => /FOMC statement/i.test(i.title) && Math.abs(i.published_at - ts) < 18 * 3600e3);
+  if (!hit) return null;
+  const p = await xfetch(env, hit.url, {}, "fomcpage");
+  if (!p.ok) throw new Error(`FOMC statement page: HTTP ${p.status}`);
+  return { url: hit.url, text: stripTags(await p.text()) };
+}
+
 export async function fetchFred(env, series, units = "lin", limit = 3) {
   const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${series}&api_key=${env.FRED_API_KEY}` +
     `&file_type=json&sort_order=desc&limit=${limit}&units=${units}`;

@@ -2,9 +2,9 @@
 // to IntelHub. Each step is isolated: one failing source never stops the rest.
 
 import { fetchFeed, fetchGoogleNews, fetchGdelt, fetchCalendar, fetchBls, fetchFred, sendTelegram, fetchTreasury, fetchDxyDaily,
-  fetchDelta, DELTA_SYMBOLS } from "./sources.js";
+  fetchDelta, DELTA_SYMBOLS, fetchBlsV1, fetchFomcStatement } from "./sources.js";
 import { scoreBatch, writeOverview } from "./ai.js";
-import { lookup, parseBls, parseFred, expectedBlsPeriod } from "./calendar.js";
+import { lookup, parseBls, parseBlsLevels, parseFred, expectedBlsPeriod, parseFomcRate } from "./calendar.js";
 
 
 export function intelStub(env) { return env.INTEL.get(env.INTEL.idFromName("main")); }
@@ -104,14 +104,17 @@ export async function runTick(env, nowArg) {
         const reg = lookup(e.title, e.country);
         const d = data[reg.src.series];
         if (!d || d.value === null || !Number.isFinite(d.value)) continue;
-        const fresh = e.pre_period ? d.period !== e.pre_period
+        const fresh = reg.src.type === "fomc" ? true
+          : e.pre_period ? d.period !== e.pre_period
           : reg.src.type === "bls" ? d.period === expectedBlsPeriod(e.ts)
           : Date.parse(d.period) > e.ts - 12 * 86400e3;
         if (!fresh) continue;
         const dp = reg.unit === "%" ? 1 : reg.unit === "M" ? 2 : 0;
-        await hub(env, "/internal/actual", { id: e.id, actual: d.value, dp, revisedPrev: d.prevValue,
-          source: reg.src.type === "bls" ? `BLS (${reg.src.series})` : `FRED (${reg.src.series})`,
-          url: reg.src.type === "bls" ? `https://data.bls.gov/timeseries/${reg.src.series}` : `https://fred.stlouisfed.org/series/${reg.src.series}` });
+        const label = reg.src.type === "fomc" ? "Federal Reserve FOMC statement"
+          : reg.src.type === "bls" ? `BLS ${reg.src.series}${d.computed ? " (computed from official index — may differ ±0.1 from headline)" : ""}`
+          : `FRED (${reg.src.series})`;
+        await hub(env, "/internal/actual", { id: e.id, actual: d.value, dp: reg.src.type === "fomc" ? 2 : dp, revisedPrev: d.prevValue, source: label,
+          url: d.url || (reg.src.type === "bls" ? `https://data.bls.gov/timeseries/${reg.src.series}` : `https://fred.stlouisfed.org/series/${reg.src.series}`) });
         n++;
       }
       return n;
@@ -166,20 +169,29 @@ export async function runTick(env, nowArg) {
   return log;
 }
 
-// Fetch BLS (batched) + FRED series needed by snapshot/poll events.
+// Fetch official data for snapshot/poll events: BLS (key or key-free), FRED (key), FOMC statement (no key).
 async function fetchOfficial(env, events) {
-  const bls = {}, fred = {};
+  const bls = {}, fred = {}, fomc = [];
   for (const e of events) {
     const src = lookup(e.title, e.country)?.src;
     if (!src) continue;
-    if (src.type === "bls" && env.BLS_API_KEY) bls[src.series] = src;
+    if (src.type === "bls") bls[src.series] = src;
     if (src.type === "fred" && env.FRED_API_KEY) fred[src.series] = src;
+    if (src.type === "fomc" && e.mode === "poll") fomc.push(e);
   }
   const out = {};
-  if (Object.keys(bls).length) Object.assign(out, parseBls(await fetchBls(env, Object.keys(bls)), bls));
+  if (Object.keys(bls).length) {
+    if (env.BLS_API_KEY) Object.assign(out, parseBls(await fetchBls(env, Object.keys(bls)), bls));
+    else Object.assign(out, parseBlsLevels(await fetchBlsV1(env, Object.keys(bls)), bls));
+  }
   for (const [series, spec] of Object.entries(fred).slice(0, 4)) {
     const v = parseFred(await fetchFred(env, series, spec.units, 3), spec);
     if (v) out[series] = v;
+  }
+  if (fomc.length) {
+    const st = await fetchFomcStatement(env, fomc[0].ts);
+    const rate = st && parseFomcRate(st.text);
+    if (rate) out.FOMC = { period: "fomc:" + fomc[0].ts, value: rate.upper, prevValue: null, url: st.url };
   }
   return out;
 }

@@ -251,8 +251,10 @@ export class IntelHub extends DurableObject {
     const pending = this.pendingForAI();
     const calLast = this.get("cal:last", 0);
     const snap = this.q(`SELECT id, title, country, ts FROM events WHERE snap_at IS NULL AND ts<=? AND ts>=?`, now + 12 * MIN, now - 3 * H);
+    // Releases still missing an actual: every minute for 3h, then hourly catch-up for 10 days.
+    const hourly = !!this.env.TEST_ALL_SOURCES || Math.floor(now / MIN) % 60 === 7;
     const poll = this.q(`SELECT id, title, country, ts, pre_period FROM events WHERE actual IS NULL AND ts<=? AND ts>=? AND country='USD'`,
-      now, now - 3 * H).filter((e) => lookup(e.title, e.country)?.src);
+      now, now - (hourly ? 10 * DAY : 3 * H)).filter((e) => lookup(e.title, e.country)?.src);
     const digestMin = hhmmToMin(s.digestTime) ?? 420;
     const p = istParts(now);
     const digestDue = this.get("digest:last", "") !== day && p.h * 60 + p.mi >= digestMin && p.h * 60 + p.mi < digestMin + 120;
@@ -806,7 +808,8 @@ export class IntelHub extends DurableObject {
   eventOut(e) {
     const reg = lookup(e.title, e.country);
     const move = (p) => (p && p > 0 && e.gold_at ? +(p - e.gold_at).toFixed(2) : null);
-    return { ...e, name: reg?.name || e.title, has_source: !!reg?.src, consensus: e.consensus ?? null,
+    const auto = !!reg?.src && (reg.src.type !== "fred" || !!this.env.FRED_API_KEY);
+    return { ...e, name: reg?.name || e.title, has_source: auto, consensus: e.consensus ?? null,
       reaction: e.gold_at ? { at: e.gold_at, m15: move(e.gold_15), m60: move(e.gold_60) } : null };
   }
 

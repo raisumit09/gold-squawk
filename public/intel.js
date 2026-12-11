@@ -170,7 +170,7 @@
       return `${dayRow}<tr class="ev" data-ev="${esc(e.id)}">
         <td>${tIST(e.ts)}</td><td>${esc(e.country)}</td>
         <td><span class="imp ${esc(e.impact)}"></span>${esc(e.name)}</td>
-        <td><b>${e.actual ? esc(e.actual) : `<span class="muted">${e.ts < Date.now() ? "Unavailable" : "—"}</span>`}</b></td>
+        <td><b>${e.actual ? esc(e.actual) : `<span class="muted" title="${e.ts < Date.now() ? esc(e.has_source ? "Fetching from the official source — retried every minute for 3h, then hourly for 10 days" : e.country === "USD" ? "No free official feed for this release (FRED key or manual entry)" : "Only US releases get automatic actuals") : ""}">${e.ts >= Date.now() ? "—" : e.has_source && Date.now() - e.ts < 10 * 86400e3 ? "Fetching…" : "Unavailable"}</span>`}</b></td>
         <td>${esc(e.consensus ?? e.forecast ?? "Unavailable")}${e.consensus ? "" : e.forecast ? ' <span class="muted" title="Not yet frozen">*</span>' : ""}</td>
         <td class="hide-m">${esc(e.previous || "—")}${e.revised_prev ? ` <span class="muted">(rev ${esc(e.revised_prev)})</span>` : ""}</td>
         <td class="hide-m">${e.surprise !== null && e.surprise !== undefined ? signed(e.surprise, Math.abs(e.surprise) < 10 ? 2 : 0) : ""}</td>

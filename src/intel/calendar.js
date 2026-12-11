@@ -40,7 +40,7 @@ export const REGISTRY = [
   { re: /^ism manufacturing pmi/i, name: "US ISM Manufacturing PMI", higher: "strong", unit: "", band: 0.3, src: null },
   { re: /^ism services pmi/i, name: "US ISM Services PMI", higher: "strong", unit: "", band: 0.3, src: null },
   { re: /consumer (confidence|sentiment)/i, name: "US Consumer Confidence", higher: "strong", unit: "", band: 1, src: null },
-  { re: /^federal funds rate/i, name: "Fed Funds Rate", higher: "rates", unit: "%", band: 0.01, src: null },
+  { re: /^federal funds rate/i, name: "Fed Funds Rate (upper bound)", higher: "rates", unit: "%", band: 0.01, src: { type: "fomc", series: "FOMC" } },
   { re: /^core pce price index y\/y/i, name: "US Core PCE y/y", higher: "hot", unit: "%", band: 0.05, src: null },
   { re: /^empire state manufacturing index|^philly fed manufacturing index/i, name: null, higher: "strong", unit: "", band: 1, src: null },
 ];
@@ -171,6 +171,43 @@ export function parseBls(json, wanted) {
     out[s.seriesID] = { period: `${rows[0].year}-${rows[0].period}`, value: pick(rows[0]), prevValue: pick(rows[1]) };
   }
   return out;
+}
+
+// Key-free BLS (API v1) has no calculations: derive them from the official index/levels.
+export function parseBlsLevels(json, wanted) {
+  const out = {};
+  for (const s of json?.Results?.series || []) {
+    const spec = wanted[s.seriesID];
+    if (!spec) continue;
+    const rows = (s.data || []).filter((r) => /^M\d\d$/.test(r.period) && r.period !== "M13")
+      .map((r) => ({ key: `${r.year}-${r.period}`, v: parseFloat(r.value) })).filter((r) => Number.isFinite(r.v));
+    if (rows.length < 2) continue;
+    const calc = (i) => {
+      const a = rows[i], b = rows[i + 1], y = rows[i + 12];
+      if (!a) return null;
+      if (spec.calc === "value") return a.v;
+      if (spec.calc === "net1") return b ? Math.round(a.v - b.v) : null;
+      if (spec.calc === "pct1") return b ? +(((a.v / b.v) - 1) * 100).toFixed(1) : null;
+      if (spec.calc === "pct12") return y ? +(((a.v / y.v) - 1) * 100).toFixed(1) : null;
+      return null;
+    };
+    out[s.seriesID] = { period: rows[0].key, value: calc(0), prevValue: calc(1), computed: spec.calc !== "value" };
+  }
+  return out;
+}
+
+// "3-3/4" -> 3.75, "4" -> 4, "4-1/4" -> 4.25
+function fracPercent(t) {
+  const m = /^(\d+)(?:[-\s](\d)\/(\d))?$/.exec(String(t).trim());
+  return m ? +m[1] + (m[2] ? +m[2] / +m[3] : 0) : null;
+}
+// Upper bound of the fed funds target range from the official FOMC statement text.
+export function parseFomcRate(text) {
+  const t = String(text || "").replace(/\s+/g, " ");
+  const m = /target range for the federal funds rate (?:at|to) (\d+(?:[-\s]\d\/\d)?) to (\d+(?:[-\s]\d\/\d)?) percent/i.exec(t);
+  if (!m) return null;
+  const hi = fracPercent(m[2]);
+  return hi === null ? null : { upper: hi, lower: fracPercent(m[1]) };
 }
 
 export function parseFred(json, spec) {
