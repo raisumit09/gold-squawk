@@ -69,7 +69,9 @@
   let refreshTimer = null;
   document.getElementById("itabs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-tab]"); if (!b) return;
-    tab = b.dataset.tab; store.set("tab", tab); render();
+    tab = b.dataset.tab; store.set("tab", tab);
+    if (tab !== "impact") { if (impFull) toggleFull(false); document.getElementById("impwrap")?.remove(); }
+    render();
   });
 
   // ---------- live alerts from the squawk WebSocket ----------
@@ -182,7 +184,7 @@
   const calHead = `<tr><th>IST</th><th>Ccy</th><th>Event</th><th>Actual</th><th>Consensus</th><th class="hide-m">Previous</th><th class="hide-m">Surprise</th><th class="hide-m">Read</th><th>Bias</th></tr>`;
 
   // ---------- IMPACT MAP: XAUUSD chart + what moved it and why ----------
-  let lwcP = null, impRange = store.get("irange", "1w"), impChart = null, impSeries = null, impData = null, impSel = null;
+  let lwcP = null, impRange = store.get("irange2", "1m"), impMode = store.get("imode", "big"), impChart = null, impSeries = null, impBands = null, impData = null, impSel = null;
   const loadLwc = () => lwcP || (lwcP = new Promise((ok, no) => {
     if (window.LightweightCharts) return ok();
     const s = document.createElement("script"); s.src = "/vendor/lightweight-charts.js"; s.onload = ok; s.onerror = () => { lwcP = null; no(new Error("chart library failed to load")); };
@@ -190,66 +192,127 @@
   }));
   const IST_OFF = 19800; // chart shows IST
   const toBar = (ms, bar) => Math.floor(ms / bar) * bar / 1000 + IST_OFF;
-  const usd = (m, d = 0) => m == null ? "—" : (m > 0 ? "+" : m < 0 ? "−" : "±") + "$" + Math.abs(m).toFixed(Math.abs(m) < 10 ? 1 : d);
+  const usd = (m) => m == null ? "—" : (m > 0 ? "+" : m < 0 ? "−" : "±") + "$" + Math.abs(m).toFixed(Math.abs(m) < 10 ? 1 : 0);
   const mvCls = (m) => m == null ? "" : m > 0 ? "up" : m < 0 ? "dn" : "";
-  const pinLabel = (p) => p.kind === "news" ? "News" : p.title.replace(/^US /, "");
+  const SHORT = { "CPI inflation": "CPI", "PPI": "PPI", "Jobs report": "NFP", "Fed decision": "Fed", "PCE inflation": "PCE", "Jobless claims": "Claims",
+    "GDP": "GDP", "Retail sales": "Retail", "JOLTS": "JOLTS", "ISM": "ISM", "Major news": "News" };
+  const pinShort = (p) => SHORT[p.family] || p.title.split(" ").slice(0, 2).join(" ");
+  const pinMove = (p) => p.reaction?.x5 ?? p.reaction?.m15 ?? null;
+  const dtIST = (ms) => `${dIST(ms)} ${tIST(ms)}`;
   async function renderImpact(quiet) {
-    const d = await api("/api/impact?range=" + impRange);
+    const d = await api(`/api/impact?range=${impRange}&mode=${impMode}`);
     impData = d;
     if (!quiet || !document.getElementById("impchart")) {
+      const full = impFull;
+      document.getElementById("impwrap")?.remove();      // may sit on <body> while expanded
+      document.getElementById("impslot")?.remove();
       body.innerHTML = `
-        <div class="imp-head">
-          <div><b>Impact map · XAUUSD</b><small>What moved gold, by how much, and why. Pins = high-impact US data &amp; S1 news.</small></div>
-          <div class="seg" id="imprange">${["1d", "1w", "1m", "3m"].map((r) => `<button data-r="${r}" class="${r === impRange ? "on" : ""}">${r.toUpperCase()}</button>`).join("")}</div>
+        <div id="impslot"></div><div id="impwrap" class="${full ? "imp-full" : ""}">
+          <div class="imp-head">
+            <div><b>Impact map · XAUUSD</b><small>Pins = CPI · PPI · NFP · Fed · PCE and big headlines, with the move within 5 minutes. Shaded = 24h moves over $100.</small></div>
+            <div class="imp-ctl">
+              <div class="seg" id="imprange">${["1d", "1w", "1m", "3m", "6m", "1y"].map((r) => `<button data-r="${r}" class="${r === impRange ? "on" : ""}">${r.toUpperCase()}</button>`).join("")}</div>
+              <div class="seg" id="impmode"><button data-m="big" class="${impMode === "big" ? "on" : ""}" title="Only releases/news that moved gold $${d.threshold}+ within 5 minutes">≥ $${d.threshold} in 5m</button><button data-m="all" class="${impMode === "all" ? "on" : ""}" title="Every CPI, PPI, NFP, Fed and PCE release">All key releases</button></div>
+              <button class="ibtn" id="impexp" title="Expand chart">${full ? "✕ Close" : "⤢ Expand"}</button>
+            </div>
+          </div>
+          <div class="imp-chart" id="impchart"><div class="empty">Loading chart…</div></div>
+          <div class="imp-tip" id="imptip"></div>
+          <div class="imp-legend"><span><i class="lg up"></i>pin: gold up within 5 min</span><span><i class="lg dn"></i>pin: gold down</span><span><i class="lg band"></i>24h move &gt; $100</span><span class="muted">hover a pin or shaded zone for the story</span></div>
+          <div class="imp-detail" id="impdetail"></div>
         </div>
-        <div class="imp-chart" id="impchart"><div class="empty">Loading chart…</div></div>
-        <div class="imp-detail" id="impdetail"></div>
         <div class="imp-cols">
-          <div><h4>What moved gold</h4><div id="implist"></div></div>
-          <div><h4>Coming up (US, high impact)</h4><div id="impup"></div><h4>How hard each event hits gold</h4><div id="impsens"></div></div>
+          <div><h4>What moved gold <small id="impcount"></small></h4><div id="implist"></div></div>
+          <div><h4>Big 24-hour moves (over $100)</h4><div id="impbands"></div>
+            <h4>Coming up (US)</h4><div id="impup"></div>
+            <h4>How hard each release hits gold <small>avg move in 5 min · last 12 months</small></h4><div id="impsens"></div></div>
         </div>
-        <div class="disc">Moves are XAUUSD from the last close before the release to 15 min / 60 min / 4 h after, measured from this app's own price feed. History builds up from when the feed started${d.dataSince ? ` (${dIST(d.dataSince)})` : ""}. "Why" is a rules-based reading of the surprise, not a guarantee. Not financial advice.</div>`;
+        <div class="disc" id="impdisc"></div>`;
       document.getElementById("imprange").onclick = (e) => {
         const b = e.target.closest("button[data-r]"); if (!b) return;
-        impRange = b.dataset.r; store.set("irange", impRange); impSel = null; renderImpact(false);
+        impRange = b.dataset.r; store.set("irange2", impRange); impSel = null; renderImpact(false);
       };
+      document.getElementById("impmode").onclick = (e) => {
+        const b = e.target.closest("button[data-m]"); if (!b) return;
+        impMode = b.dataset.m; store.set("imode", impMode); impSel = null; renderImpact(false);
+      };
+      document.getElementById("impexp").onclick = () => toggleFull();
+      if (full) toggleFull(true);
       try { await loadLwc(); } catch (e) { document.getElementById("impchart").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
       buildChart();
     } else updateChart();
     drawImpactLists();
   }
+  let impFull = false;
+  function toggleFull(force) {
+    const w = document.getElementById("impwrap"); if (!w) return;
+    const on = typeof force === "boolean" ? force : !impFull;
+    impFull = on;
+    // fixed overlay must live on <body>: a transformed ancestor would trap it inside the panel
+    if (on && w.parentNode !== document.body) document.body.appendChild(w);
+    if (!on) { const slot = document.getElementById("impslot"); if (slot && w.parentNode === document.body) slot.after(w); }
+    w.classList.toggle("imp-full", on);
+    document.body.classList.toggle("noscroll", on);
+    document.getElementById("impexp").textContent = on ? "✕ Close" : "⤢ Expand";
+    setTimeout(() => impChart?.timeScale().fitContent(), 60);
+  }
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") toggleFull(false); });
   function buildChart() {
     const el = document.getElementById("impchart");
     if (!el || !window.LightweightCharts) return;
     if (impChart) { try { impChart.remove(); } catch {} impChart = null; }
     el.innerHTML = "";
-    if (!impData.candles.length) { el.innerHTML = `<div class="empty">No XAUUSD price history yet for this range. The chart fills in as TradingView ticks arrive.</div>`; return; }
+    if (!impData.candles.length) { el.innerHTML = `<div class="empty">No XAUUSD price history for this range yet — it loads in the background (about an hour for a full year).</div>`; return; }
     const LW = window.LightweightCharts;
-    impChart = LW.createChart(el, { autoSize: true, height: 320,
+    impChart = LW.createChart(el, { autoSize: true,
       layout: { background: { color: "transparent" }, textColor: "#9aa3b2", fontSize: 11 },
       grid: { vertLines: { color: "rgba(255,255,255,.04)" }, horzLines: { color: "rgba(255,255,255,.05)" } },
       rightPriceScale: { borderColor: "rgba(255,255,255,.1)" },
-      timeScale: { borderColor: "rgba(255,255,255,.1)", timeVisible: true, secondsVisible: false },
+      timeScale: { borderColor: "rgba(255,255,255,.1)", timeVisible: impData.bar < 4 * 3600e3, secondsVisible: false, minBarSpacing: 0.05 },
       crosshair: { mode: 0 }, localization: { priceFormatter: (p) => p.toFixed(2) } });
+    impBands = impChart.addHistogramSeries({ priceScaleId: "bands", lastValueVisible: false, priceLineVisible: false, base: 0 });
+    impChart.priceScale("bands").applyOptions({ scaleMargins: { top: 0, bottom: 0 }, visible: false });
     impSeries = impChart.addCandlestickSeries({ upColor: "#26a69a", downColor: "#ef5350", borderVisible: false, wickUpColor: "#26a69a", wickDownColor: "#ef5350" });
     updateChart();
     impChart.timeScale().fitContent();
-    impChart.subscribeClick((prm) => {
-      if (!prm.time) return;
-      const hit = impData.pins.filter((p) => Math.abs(toBar(p.ts, impData.bar) - prm.time) * 1000 <= impData.bar);
-      if (hit.length) selectPin(hit[0], false);
-    });
+    impChart.subscribeClick((prm) => { const p = prm.time && pinsAt(prm.time)[0]; if (p) selectPin(p, false); });
+    impChart.subscribeCrosshairMove(showTip);
+  }
+  const pinsAt = (time) => impData.pins.filter((p) => toBar(p.ts, impData.bar) === time);
+  const bandAt = (time) => impData.bands.find((b) => time >= toBar(b.from, impData.bar) && time <= toBar(b.to - 1, impData.bar));
+  function showTip(prm) {
+    const tip = document.getElementById("imptip");
+    if (!tip) return;
+    if (!prm.time || !prm.point) { tip.style.display = "none"; return; }
+    const ps = pinsAt(prm.time), b = !ps.length && bandAt(prm.time);
+    if (!ps.length && !b) { tip.style.display = "none"; return; }
+    if (ps.length) {
+      tip.innerHTML = ps.slice(0, 2).map((p) => { const r = p.reaction || {};
+        return `<div class="tt"><b>${esc(p.title)}</b> <small>${dtIST(p.ts)} IST</small><div>${esc(p.why)}</div>
+          <div class="tm"><span class="${mvCls(r.x5)}">5m ${usd(r.x5)}</span><span class="${mvCls(r.m15)}">15m ${usd(r.m15)}</span><span class="${mvCls(r.m60)}">1h ${usd(r.m60)}</span><span class="${mvCls(r.m240)}">4h ${usd(r.m240)}</span></div></div>`; }).join("");
+    } else {
+      tip.innerHTML = `<div class="tt"><b>24h move ${usd(b.move)}</b> <small>${dtIST(b.from)} → ${dtIST(b.to)} IST</small>
+        <div>Gold went from $${b.start.toFixed(2)} to $${b.end.toFixed(2)} (range $${b.lo.toFixed(0)}–$${b.hi.toFixed(0)}).${b.pins.length ? ` Inside this window: ${esc(b.pins.join(", "))}.` : " No tracked US release or S1 headline inside — likely flows, positioning or news outside the US calendar."}</div></div>`;
+    }
+    const wrap = document.getElementById("impchart"), W = wrap.clientWidth;
+    tip.style.display = "block";
+    const tw = Math.min(340, W - 16);
+    tip.style.width = tw + "px";
+    tip.style.left = Math.max(8, Math.min(W - tw - 8, prm.point.x + 14)) + "px";
+    tip.style.top = (wrap.offsetTop + Math.max(6, Math.min(wrap.clientHeight - tip.offsetHeight - 6, prm.point.y - 20))) + "px";
   }
   function updateChart() {
     if (!impSeries) return;
     const bar = impData.bar;
-    impSeries.setData(impData.candles.map((c) => ({ time: c.t / 1000 + IST_OFF, open: c.o, high: c.h, low: c.l, close: c.c })));
+    const candles = impData.candles.map((c) => ({ time: c.t / 1000 + IST_OFF, open: c.o, high: c.h, low: c.l, close: c.c }));
+    impSeries.setData(candles);
+    impBands.setData(candles.map((c) => { const b = bandAt(c.time); return b ? { time: c.time, value: 1, color: b.move > 0 ? "rgba(38,166,154,.13)" : "rgba(239,83,80,.13)" } : { time: c.time, value: 0, color: "rgba(0,0,0,0)" }; }));
     const first = impData.candles[0]?.t ?? Infinity;
     const markers = impData.pins.filter((p) => p.ts >= first).map((p) => {
-      const m = p.reaction?.m60, up = m != null ? m > 0 : p.bias === "BULLISH";
+      const m = pinMove(p), up = m != null ? m > 0 : p.bias === "BULLISH";
       return { time: toBar(p.ts, bar), position: up ? "belowBar" : "aboveBar", shape: up ? "arrowUp" : "arrowDown",
-        color: m == null ? "#8a93a5" : up ? "#26a69a" : "#ef5350",
-        text: `${pinLabel(p)}${p.matched === true ? " ✓" : p.matched === false ? " ✗" : ""}${m != null ? " " + usd(m) : ""}`, id: String(p.ts) };
+        color: m == null ? "#8a93a5" : up ? "#26a69a" : "#ef5350", size: m != null && Math.abs(m) >= 50 ? 2 : 1,
+        text: `${pinShort(p)} ${m != null ? usd(m) : ""}`.trim(), id: String(p.ts) };
     }).sort((a, b) => a.time - b.time);
     impSeries.setMarkers(markers);
   }
@@ -259,49 +322,62 @@
     const lines = (p.lines || []).map((l) => `<tr><td>${esc(l.name)}</td><td><b>${esc(l.actual ?? "—")}</b></td><td>${esc(l.consensus ?? "—")}</td><td>${esc(l.previous ?? "—")}</td><td>${esc(l.verdict ?? "")}</td></tr>`).join("");
     document.getElementById("impdetail").innerHTML = `
       <div class="imp-card sel">
-        <div class="imp-t">${p.kind === "news" ? "📰" : "📊"} <b>${esc(p.title)}</b> <small>${dIST(p.ts)} · ${tIST(p.ts)} IST</small> ${biasBadge(p.bias)}</div>
+        <div class="imp-t">${p.kind === "news" ? "📰" : "📊"} <b>${esc(p.title)}</b> <small>${dtIST(p.ts)} IST</small> ${biasBadge(p.bias)}</div>
         <div class="imp-why">${esc(p.why)}</div>
-        <div class="imp-moves"><span>Gold before <b>${r.base != null ? "$" + r.base.toFixed(2) : "—"}</b></span>
-          <span class="${mvCls(r.m15)}">15m <b>${usd(r.m15)}</b></span><span class="${mvCls(r.m60)}">60m <b>${usd(r.m60)}</b></span><span class="${mvCls(r.m240)}">4h <b>${usd(r.m240)}</b></span>
-          ${p.matched === true ? `<span class="ok">✓ moved as the call said</span>` : p.matched === false ? `<span class="bad">✗ moved against the call</span>` : ""}</div>
+        <div class="imp-moves"><span>Gold before <b>${r.base != null ? "$" + Number(r.base).toFixed(2) : "—"}</b></span>
+          <span class="${mvCls(r.x5)}">within 5m <b>${usd(r.x5)}</b></span><span class="${mvCls(r.m15)}">15m <b>${usd(r.m15)}</b></span>
+          <span class="${mvCls(r.m60)}">1h <b>${usd(r.m60)}</b></span><span class="${mvCls(r.m240)}">4h <b>${usd(r.m240)}</b></span>
+          ${p.matched === true ? `<span class="ok">✓ moved the way the data pointed</span>` : p.matched === false ? `<span class="bad">✗ moved against the data</span>` : ""}</div>
         ${lines ? `<table class="imp-tbl"><tr><th>Release</th><th>Actual</th><th>Expected</th><th>Prev</th><th></th></tr>${lines}</table>` : ""}
         ${p.kind === "news" ? `<button class="linkbtn" data-story="${p.id}">Open story →</button>` : ""}
       </div>`;
     const sb = document.querySelector("#impdetail [data-story]"); if (sb) sb.onclick = () => openStory(+sb.dataset.story);
     document.querySelectorAll("#implist .imp-row").forEach((x) => x.classList.toggle("on", +x.dataset.ts === p.ts));
-    if (zoom && impChart) {
-      const t = toBar(p.ts, impData.bar), w = impData.bar / 1000 * 40;
-      impChart.timeScale().setVisibleRange({ from: t - w, to: t + w });
-    }
-    if (zoom) document.getElementById("impchart").scrollIntoView({ behavior: "smooth", block: "center" });
+    if (zoom) zoomTo(p.ts - 12 * 3600e3, p.ts + 12 * 3600e3);
+  }
+  function zoomTo(a, b) {
+    if (!impChart) return;
+    const bar = impData.bar, pad = Math.max(b - a, bar * 40) / 2, mid = (a + b) / 2;
+    impChart.timeScale().setVisibleRange({ from: toBar(mid - pad, bar), to: toBar(mid + pad, bar) });
+    document.getElementById("impchart").scrollIntoView({ behavior: "smooth", block: "center" });
   }
   function drawImpactLists() {
     const d = impData;
+    document.getElementById("impcount").textContent = d.pins.length ? `(${d.pins.length})` : "";
     document.getElementById("implist").innerHTML = d.pins.length ? d.pins.map((p) => {
-      const m = p.reaction?.m60;
+      const m = pinMove(p);
       return `<div class="imp-row ${impSel === p.ts ? "on" : ""}" data-ts="${p.ts}">
-        <div class="imp-mv ${mvCls(m)}">${m == null ? "—" : usd(m)}<small>60m</small></div>
-        <div><b>${esc(p.title)}</b> <small>${dIST(p.ts)} ${tIST(p.ts)}</small>
+        <div class="imp-mv ${mvCls(m)}">${m == null ? "—" : usd(m)}<small>${p.reaction?.x5 != null ? "in 5m" : p.reaction?.m15 != null ? "in 15m" : ""}</small></div>
+        <div><b>${esc(p.title)}</b> <small>${dtIST(p.ts)}</small>
           ${p.matched === true ? `<span class="ok">✓</span>` : p.matched === false ? `<span class="bad">✗</span>` : ""}
           <div class="imp-why s">${esc(p.why)}</div></div></div>`;
-    }).join("") : `<div class="empty">No high-impact releases or S1 news with recorded data in this range yet.</div>`;
+    }).join("") : `<div class="empty">${d.mode === "big" ? `Nothing moved gold $${d.threshold}+ within 5 minutes in this range${d.history.done ? "" : " (history still loading)"}. Switch to “All key releases” to see every CPI/NFP/Fed print.` : "No key releases in this range."}</div>`;
     document.getElementById("implist").onclick = (e) => {
       const row = e.target.closest(".imp-row"); if (!row) return;
       const p = d.pins.find((x) => x.ts === +row.dataset.ts); if (p) selectPin(p, true);
     };
+    document.getElementById("impbands").innerHTML = d.bands.length ? d.bands.map((b, i) => `
+      <div class="imp-band" data-i="${i}"><span class="imp-mv ${mvCls(b.move)}">${usd(b.move)}</span>
+        <div><b>${dIST(b.from)} → ${dIST(b.to)}</b> <small>${tIST(b.from)}–${tIST(b.to)} IST</small>
+        <small>$${b.start.toFixed(0)} → $${b.end.toFixed(0)}${b.pins.length ? ` · ${esc(b.pins.join(", "))}` : ""}</small></div></div>`).join("")
+      : `<div class="empty">No 24-hour window moved more than $100 in this range.</div>`;
+    document.getElementById("impbands").onclick = (e) => { const r = e.target.closest(".imp-band"); if (r) { const b = d.bands[+r.dataset.i]; zoomTo(b.from, b.to); } };
     document.getElementById("impup").innerHTML = d.upcoming.length ? d.upcoming.map((u) => {
-      const sens = d.sensitivity.find((s) => u.title.toLowerCase().includes(s.family.split(" ")[0].toLowerCase()));
+      const sens = d.sensitivity.find((s) => s.family === u.family);
       return `<div class="imp-up"><span class="when">${dIST(u.ts)}<br><b>${tIST(u.ts)}</b></span>
         <div><b>${esc(u.title)}</b>${u.lines.map((l) => `<small>${esc(l.name)} · exp ${esc(l.consensus ?? "—")} · prev ${esc(l.previous ?? "—")}</small>`).join("")}
-        ${sens ? `<small class="hint">Typically moves gold ~$${sens.avg} in 60m (${sens.n} seen)</small>` : ""}</div></div>`;
+        ${sens ? `<small class="hint">Usually moves gold ~$${sens.avg} within 5 min (max $${sens.max}, ${sens.n} releases)</small>` : ""}</div></div>`;
     }).join("") : `<div class="empty">Nothing high-impact in the next 7 days.</div>`;
     const max = Math.max(1, ...d.sensitivity.map((s) => s.avg));
     document.getElementById("impsens").innerHTML = d.sensitivity.length ? d.sensitivity.map((s) => `
       <div class="sens"><span>${esc(s.family)}</span><div class="bar"><i style="width:${(s.avg / max * 100).toFixed(0)}%"></i></div>
-        <b>$${s.avg}</b><small>${s.n}× ${s.hitRate != null ? `· call right ${s.hitRate}%` : ""}</small></div>`).join("")
-      : `<div class="empty">Builds up after a few releases with price data.</div>`;
+        <b>$${s.avg}</b><small>${s.n} releases · biggest $${s.max} · ${s.bigPct}% moved $${d.threshold}+</small></div>`).join("")
+      : `<div class="empty">Fills in as price history loads.</div>`;
+    const h = d.history || {};
+    document.getElementById("impdisc").innerHTML = `Chart = XAUUSD 15-minute data built from your TradingView feed${d.liveSince ? ` (since ${dIST(d.liveSince)})` : ""}; older history and any gaps are filled from ${esc(h.symbol || "PAXG")} 5-minute candles shifted to the XAUUSD level${h.offset != null ? ` (${usd(h.offset)})` : ""} — dollar moves match, the level can differ by a couple of dollars. ${h.done ? "" : `History is still loading${h.oldest ? `, back to ${dIST(h.oldest)} so far` : ""}. `}Moves are measured from the last price before the release. “Why” is a rules-based reading of the surprise, not a guarantee. Not financial advice.`;
     if (impSel) { const p = d.pins.find((x) => x.ts === impSel); if (p) selectPin(p, false); }
     else if (d.pins[0]) selectPin(d.pins[0], false);
+    else document.getElementById("impdetail").innerHTML = "";
   }
 
   async function renderBrief() {
@@ -473,7 +549,7 @@
         ${flag(cfg.ai.gemini, "Gemini AI (main analyst)", "add GEMINI_API_KEY from aistudio.google.com")}
         ${flag(cfg.ai.groq, "Groq AI (backup)", "optional: add GROQ_API_KEY from console.groq.com")}
         ${flag(cfg.telegram, "Telegram alerts", cfg.telegramBot ? "add TELEGRAM_CHAT_ID (use Find my chat below)" : "add TELEGRAM_BOT_TOKEN from @BotFather, then TELEGRAM_CHAT_ID")}
-        ${flag(cfg.bls, "BLS actuals (CPI, NFP, PPI…)", "add BLS_API_KEY (free, data.bls.gov/registrationEngine)")}
+        ${cfg.bls ? flag(true, "BLS actuals (CPI, NFP, PPI…)", "") : `<div><span class="ok">✓</span> BLS actuals (CPI, NFP, PPI…) <span class="muted">— read from the official BLS release feeds (no key needed). Optional: BLS_API_KEY adds revisions.</span></div>`}
         ${flag(cfg.fred, "FRED actuals + daily yields", "add FRED_API_KEY (free, fred.stlouisfed.org)")}
         ${flag(cfg.webhookSecret, "Webhook secret", "recommended")}
       </div>
@@ -485,7 +561,9 @@
         <span class="muted">Calendar</span><span>${st.calendarLast ? ago(st.calendarLast) : "never"}</span>
         <span class="muted">Last digest</span><span>${esc(st.lastDigest || "none yet")}</span>
         ${st.db ? `<span class="muted">Database use</span><span>${st.db.reads.toLocaleString()} rows read since ${ago(st.db.since)} <span class="muted">(free limit 5,000,000/day)</span></span>` : ""}
-        ${st.ai.lastErrors ? `<span class="muted">Last AI error</span><span class="bad">${esc(st.ai.lastErrors.errors.join(" | "))} (${ago(st.ai.lastErrors.at)})</span>` : ""}
+        ${Object.entries(st.ai.pause || {}).map(([k, v]) => `<span class="muted">AI paused</span><span class="bad">${k === "gemini" ? "Gemini" : "Groq"}: ${esc(v.why)} — paused until ${tIST(v.until)} IST, rules-based analysis is used meanwhile.${k === "gemini" && /credit/.test(v.why) ? ` <span class="muted">Fix: aistudio.google.com → Get API key → <b>Create API key in a new project</b> (no billing = free tier) → replace GEMINI_API_KEY in Cloudflare. Or add a free GROQ_API_KEY as backup.</span>` : ""}</span>`).join("")}
+        ${st.history ? `<span class="muted">Impact Map history</span><span>${st.history.done ? "1 year loaded" : st.history.first ? `loading… back to ${dIST(st.history.first)}` : "starting…"}${st.history.symbol ? ` <span class="muted">(${esc(st.history.symbol)} 5-min candles, shifted to XAUUSD level; live TradingView ticks replace them)</span>` : ""}</span>` : ""}
+        ${st.ai.lastErrors && !Object.keys(st.ai.pause || {}).length ? `<span class="muted">Last AI error</span><span class="bad">${esc(st.ai.lastErrors.errors.join(" | "))} (${ago(st.ai.lastErrors.at)})</span>` : ""}
       </div>
       <div class="iwrap"><table class="ical" style="margin-top:8px"><tr><th>Source</th><th>Status</th><th>Last OK</th><th>Note</th></tr>
         ${Object.values(st.sources).map((x) => `<tr><td>${esc(x.name)}</td><td class="${x.ok ? "ok" : "bad"}">${x.ok ? "OK" : "Error"}</td><td>${x.lastOk ? ago(x.lastOk) : "never"}</td><td class="muted">${esc(x.error || (x.count !== undefined ? x.count + " new" : ""))}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">No runs yet — the schedule runs every minute after deploy.</td></tr>`}

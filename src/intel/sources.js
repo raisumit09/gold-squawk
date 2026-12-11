@@ -234,3 +234,53 @@ export async function sendTelegram(env, text) {
   if (!r.ok) throw new Error(`Telegram: ${(await r.json().catch(() => ({}))).description || "HTTP " + r.status}`);
   return true;
 }
+
+// ---------- Bing News RSS (keyless backup when Google News throttles Cloudflare) ----------
+export async function fetchBingNews(env, query) {
+  const url = "https://www.bing.com/news/search?q=" + encodeURIComponent(query) + "&format=rss&qft=interval%3d%227%22";
+  const r = await xfetch(env, url, {}, "bing");
+  if (!r.ok) throw new Error(`Bing News "${query}": HTTP ${r.status}`);
+  const xml = await r.text();
+  return parseRss(xml, "bing").map((it, i) => {
+    let u = it.url;
+    try { const p = new URL(u); if (/bing\.com$/i.test(p.hostname) && p.searchParams.get("url")) u = p.searchParams.get("url"); } catch {}
+    const block = (xml.match(/<item\b[\s\S]*?<\/item>/gi) || [])[i] || "";
+    const src = /<News:Source>([\s\S]*?)<\/News:Source>/i.exec(block);
+    return { ...it, url: u, domain: domainOf(u), publisher: src ? stripTags(decodeEntities(src[1])) : it.publisher };
+  }).filter((it) => it.published_at > Date.now() - 6 * 3600e3);
+}
+
+// ---------- BLS release feeds (keyless, official headline numbers) ----------
+const BLS_FEEDS = { cpi: "https://www.bls.gov/feed/cpi.rss", ppi: "https://www.bls.gov/feed/ppi.rss", empsit: "https://www.bls.gov/feed/empsit.rss" };
+export const BLS_FEED_OF = { CUSR0000SA0: "cpi", CUSR0000SA0L1E: "cpi", CUUR0000SA0: "cpi", CUUR0000SA0L1E: "cpi",
+  WPSFD4: "ppi", WPSFD49104: "ppi", CES0000000001: "empsit", LNS14000000: "empsit" };
+export async function fetchBlsFeed(env, kind) {
+  const r = await xfetch(env, BLS_FEEDS[kind], { headers: { Accept: "application/atom+xml, application/rss+xml, */*" } }, "blsfeed");
+  if (!r.ok) throw new Error(`BLS ${kind} feed: HTTP ${r.status}`);
+  const xml = await r.text();
+  const blocks = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) || xml.match(/<item\b[\s\S]*?<\/item>/gi) || [];
+  return blocks.slice(0, 4).map((b) => {
+    const title = stripTags(tag(b, "title"));
+    const content = stripTags(tag(b, "content") || tag(b, "summary") || tag(b, "description"));
+    const when = Date.parse(tag(b, "published") || tag(b, "updated") || tag(b, "pubDate"));
+    return { title, text: (title + ". " + content).replace(/\s+/g, " "), ts: Number.isFinite(when) ? when : 0,
+      url: (attr(b, "link", "href") || tag(b, "link")).trim() };
+  });
+}
+
+// ---------- Gold price history (keyless): Delta Exchange India PAXG 5-minute candles ----------
+// PAXG tracks spot gold; dollar moves around news are the same, the level differs by a few dollars
+// (the hub shifts the level by the live XAUUSD−PAXG gap).
+export async function fetchGoldHistory(env, startMs, endMs) {
+  const s = Math.floor(startMs / 1000), e = Math.floor(endMs / 1000);
+  for (const sym of ["MARK:PAXGUSD", "PAXGUSD"]) {
+    const url = `https://api.india.delta.exchange/v2/history/candles?resolution=5m&symbol=${encodeURIComponent(sym)}&start=${s}&end=${e}`;
+    const r = await xfetch(env, url, { timeout: 15000 }, "deltahist");
+    if (!r.ok) { if (sym === "PAXGUSD") throw new Error(`Delta history: HTTP ${r.status}`); continue; }
+    const j = await r.json().catch(() => ({}));
+    const rows = (j.result || []).map((c) => ({ t: +c.time * 1000, o: +c.open, h: +c.high, l: +c.low, c: +c.close }))
+      .filter((c) => c.t && c.c > 0).sort((a, b) => a.t - b.t);
+    if (rows.length || sym === "PAXGUSD") return { symbol: sym, rows };
+  }
+  return { symbol: "PAXGUSD", rows: [] };
+}

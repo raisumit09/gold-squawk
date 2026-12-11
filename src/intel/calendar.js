@@ -216,3 +216,45 @@ export function parseFred(json, spec) {
   const v = (o) => (o ? +(parseFloat(o.value) * (spec.scale || 1)).toFixed(spec.dp ?? 1) : null);
   return { period: obs[0].date, value: v(obs[0]), prevValue: v(obs[1]) };
 }
+
+// Headline numbers straight from the BLS release feed text (keyless; no API quota).
+// entries: [{title, text, ts, url}] newest first. Returns {value, period, url, feedTs} or null.
+const VERB = "(increased|increases|rose|rises|advanced|advances|climbed|decreased|decreases|fell|falls|declined|declines|dropped|was unchanged|were unchanged|unchanged)";
+const sgn = (v, n) => (/unchanged/i.test(v) ? 0 : /decreas|fell|falls|declin|dropp/i.test(v) ? -n : n);
+export function parseBlsFeedValue(series, entries, eventTs) {
+  const e = (entries || []).find((x) => x.ts && x.ts >= eventTs - 3 * 3600e3 && x.ts <= eventTs + 5 * 86400e3);
+  if (!e) return null;
+  const t = e.text;
+  const pct = (re) => { const m = re.exec(t); if (!m) return null; return sgn(m[1], parseFloat(m[2] ?? "0")); };
+  let v = null;
+  switch (series) {
+    case "CUSR0000SA0": // CPI m/m — headline title "CPI for all items increases 0.4% in October"
+      v = pct(new RegExp(`(?:CPI for all items|Consumer Price Index for All Urban Consumers \\(CPI-U\\))\\s+${VERB}\\s*(?:by\\s+)?(\\d+(?:\\.\\d+)?)?\\s*(?:%|percent)?`, "i")); break;
+    case "CUSR0000SA0L1E": // core CPI m/m
+      v = pct(new RegExp(`all items less food and energy\\s+${VERB}\\s*(\\d+(?:\\.\\d+)?)?\\s*(?:%|percent)?(?!\\s*(?:over|for) the (?:last )?12)`, "i")); break;
+    case "CUUR0000SA0": case "CUUR0000SA0L1E": { // y/y: the sentence that mentions "12 months"
+      const core = series === "CUUR0000SA0L1E";
+      const sent = t.split(/(?<=\.)\s+/).find((x) => /12 months/i.test(x) && (core ? /less food and energy/i.test(x) : /all items index/i.test(x) && !/less food/i.test(x)));
+      const m = sent && new RegExp(`${VERB}\\s+(\\d+(?:\\.\\d+)?)\\s*(?:%|percent)`, "i").exec(sent);
+      if (m) v = sgn(m[1], parseFloat(m[2]));
+      break;
+    }
+    case "WPSFD4":
+      v = pct(new RegExp(`(?:PPI for final demand|Producer Price Index for final demand)\\s+${VERB}\\s*(\\d+(?:\\.\\d+)?)?\\s*(?:%|percent)?`, "i")); break;
+    case "WPSFD49104":
+      v = pct(new RegExp(`final demand less foods, energy, and trade services\\s+${VERB}\\s*(\\d+(?:\\.\\d+)?)?\\s*(?:%|percent)?`, "i")); break;
+    case "CES0000000001": { // "payroll employment rises by 64,000" / "changes little (+64,000)" / "(-6,000)"
+      let m = /payroll employment[^.;]*?\(\s*([+-−]?\s*[\d,]+)\s*\)/i.exec(t);
+      if (m) v = parseInt(m[1].replace(/[\s,]/g, "").replace("−", "-"), 10) / 1000;
+      else if ((m = new RegExp(`payroll employment\\s+${VERB}\\s+by\\s+([\\d,]+)`, "i").exec(t))) v = sgn(m[1], parseInt(m[2].replace(/,/g, ""), 10) / 1000);
+      break;
+    }
+    case "LNS14000000": {
+      const m = /unemployment rate[^.;]*?(\d+(?:\.\d+)?)\s*(?:%|percent)/i.exec(t);
+      if (m) v = parseFloat(m[1]);
+      break;
+    }
+  }
+  if (v === null || !Number.isFinite(v)) return null;
+  return { value: v, period: "feed:" + e.ts, url: e.url, feedTs: e.ts, prevValue: null };
+}

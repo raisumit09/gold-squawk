@@ -2,9 +2,9 @@
 // to IntelHub. Each step is isolated: one failing source never stops the rest.
 
 import { fetchFeed, fetchGoogleNews, fetchGdelt, fetchCalendar, fetchBls, fetchFred, sendTelegram, fetchTreasury, fetchDxyDaily,
-  fetchDelta, DELTA_SYMBOLS, fetchBlsV1, fetchFomcStatement } from "./sources.js";
+  fetchDelta, DELTA_SYMBOLS, fetchBlsV1, fetchFomcStatement, fetchBingNews, fetchBlsFeed, BLS_FEED_OF, fetchGoldHistory } from "./sources.js";
 import { scoreBatch, writeOverview } from "./ai.js";
-import { lookup, parseBls, parseBlsLevels, parseFred, expectedBlsPeriod, parseFomcRate } from "./calendar.js";
+import { lookup, parseBls, parseBlsLevels, parseFred, expectedBlsPeriod, parseFomcRate, parseBlsFeedValue } from "./calendar.js";
 
 
 export function intelStub(env) { return env.INTEL.get(env.INTEL.idFromName("main")); }
@@ -46,13 +46,22 @@ export async function runTick(env, nowArg) {
   const nq = cfg.newsQueries || [];
   if (nq.length && (all || m % 2 === 0)) {
     const q = nq[Math.floor(m / 2) % nq.length];
-    await step(env, "gnews", "Google News search", async () => {
-      const items = await fetchGoogleNews(env, q);
+    await step(env, "gnews", "News search (Google, Bing backup)", async () => {
+      // Google often throttles Cloudflare's shared IPs (HTTP 503/429): fall back to Bing News for that minute.
+      let items;
+      if (plan.gnewsPauseUntil > now) items = await fetchBingNews(env, q);
+      else {
+        try { items = await fetchGoogleNews(env, q); }
+        catch (e) {
+          if (/HTTP (429|503)/.test(e.message)) await hub(env, "/internal/source", { key: "gnews:pause", pauseMin: 20 });
+          items = await fetchBingNews(env, q).catch((e2) => { throw new Error(`${e.message}; Bing backup: ${e2.message}`); });
+        }
+      }
       return (await hub(env, "/internal/ingest", { items })).added;
     }, log);
   }
   const gq = cfg.gdeltQueries || [];
-  if (gq.length && (all || (m % 15 === 7 && !(plan.gdeltPauseUntil > now)))) {
+  if (cfg.gdeltOn && gq.length && (all || (m % 15 === 7 && !(plan.gdeltPauseUntil > now)))) {
     const q = gq[Math.floor(m / 15) % gq.length];
     await step(env, "gdelt", "GDELT global news", async () => {
       let items;
@@ -75,6 +84,16 @@ export async function runTick(env, nowArg) {
     return n;
   }, log);
 
+  // ---- 1c. Gold price history for the Impact Map (1 year backfill + gap repair, keyless) ----
+  if (plan.history) {
+    await step(env, "history", "Gold price history (Impact Map)", async () => {
+      const { start, end, kind } = plan.history;
+      const { symbol, rows } = await fetchGoldHistory(env, start, end);
+      const r = await hub(env, "/internal/history", { start, end, kind, symbol, rows });
+      return r.stored;
+    }, log);
+  }
+
   // ---- 2. AI analysis of pending stories (one batch per minute) ----
   if (plan.pending?.length) {
     const res = await scoreBatch(env, plan.pending, plan.budget);
@@ -93,7 +112,9 @@ export async function runTick(env, nowArg) {
   if (plan.snapshot?.length || plan.poll?.length) {
     await step(env, "actuals", "Official actuals (BLS/FRED)", async () => {
       const all = [...(plan.snapshot || []).map((e) => ({ ...e, mode: "snap" })), ...(plan.poll || []).map((e) => ({ ...e, mode: "poll" }))];
+      all.blsV1PauseUntil = plan.blsV1PauseUntil || 0;
       const data = await fetchOfficial(env, all);
+      if (data._blsPause) await hub(env, "/internal/source", { key: "blsv1:pause", pauseMin: 360 });
       let n = 0;
       for (const e of plan.snapshot || []) {
         const src = lookup(e.title, e.country)?.src;
@@ -104,19 +125,22 @@ export async function runTick(env, nowArg) {
         const reg = lookup(e.title, e.country);
         const d = data[reg.src.series];
         if (!d || d.value === null || !Number.isFinite(d.value)) continue;
-        const fresh = reg.src.type === "fomc" ? true
+        if (d.feedTs && !(d.feedTs >= e.ts - 3 * 3600e3 && d.feedTs <= e.ts + 5 * 86400e3)) continue;
+        const fresh = reg.src.type === "fomc" || d.feedTs ? true
           : e.pre_period ? d.period !== e.pre_period
           : reg.src.type === "bls" ? d.period === expectedBlsPeriod(e.ts)
           : Date.parse(d.period) > e.ts - 12 * 86400e3;
         if (!fresh) continue;
         const dp = reg.unit === "%" ? 1 : reg.unit === "M" ? 2 : 0;
-        const label = reg.src.type === "fomc" ? "Federal Reserve FOMC statement"
+        const label = reg.src.type === "fomc" ? "Federal Reserve FOMC statement" : d.feedTs ? "BLS release (official feed)"
           : reg.src.type === "bls" ? `BLS ${reg.src.series}${d.computed ? " (computed from official index — may differ ±0.1 from headline)" : ""}`
           : `FRED (${reg.src.series})`;
         await hub(env, "/internal/actual", { id: e.id, actual: d.value, dp: reg.src.type === "fomc" ? 2 : dp, revisedPrev: d.prevValue, source: label,
           url: d.url || (reg.src.type === "bls" ? `https://data.bls.gov/timeseries/${reg.src.series}` : `https://fred.stlouisfed.org/series/${reg.src.series}`) });
         n++;
       }
+      const overdue = (plan.poll || []).some((e) => now - e.ts > 45 * 60e3 && lookup(e.title, e.country)?.src?.type === "bls");
+      if (!n && overdue && data._errors?.length) throw new Error(data._errors.join(" | "));
       return n;
     }, log);
   }
@@ -182,7 +206,26 @@ async function fetchOfficial(env, events) {
   const out = {};
   if (Object.keys(bls).length) {
     if (env.BLS_API_KEY) Object.assign(out, parseBls(await fetchBls(env, Object.keys(bls)), bls));
-    else Object.assign(out, parseBlsLevels(await fetchBlsV1(env, Object.keys(bls)), bls));
+    else {
+      // Keyless: read the headline straight from the BLS release feeds (no daily quota).
+      const pollEv = events.filter((e) => e.mode === "poll");
+      const kinds = [...new Set(Object.keys(bls).map((s) => BLS_FEED_OF[s]).filter(Boolean))];
+      const feeds = {};
+      for (const k of kinds) { try { feeds[k] = await fetchBlsFeed(env, k); } catch (e) { out._errors = (out._errors || []).concat(e.message); } }
+      for (const series of Object.keys(bls)) {
+        for (const e of pollEv) {
+          if (lookup(e.title, e.country)?.src?.series !== series) continue;
+          const v = parseBlsFeedValue(series, feeds[BLS_FEED_OF[series]], e.ts);
+          if (v) { out[series] = v; break; }
+        }
+      }
+      // Old keyless API only as a last resort, and never while it is rate-limited (shared Cloudflare IPs hit its daily cap).
+      const missing = Object.keys(bls).filter((s) => !out[s]);
+      if (missing.length && pollEv.length && !(events.blsV1PauseUntil > Date.now())) {
+        try { Object.assign(out, parseBlsLevels(await fetchBlsV1(env, missing), bls)); }
+        catch (e) { if (/429/.test(e.message)) out._blsPause = true; out._errors = (out._errors || []).concat(e.message); }
+      }
+    }
   }
   for (const [series, spec] of Object.entries(fred).slice(0, 4)) {
     const v = parseFred(await fetchFred(env, series, spec.units, 3), spec);
