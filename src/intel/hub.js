@@ -79,6 +79,8 @@ export class IntelHub extends DurableObject {
       CREATE INDEX IF NOT EXISTS dg_ts ON digests(ts);
       CREATE INDEX IF NOT EXISTS st_sev ON stories(severity, first_seen);
       CREATE TABLE IF NOT EXISTS candles(ts INTEGER PRIMARY KEY, o REAL, h REAL, l REAL, c REAL, src TEXT DEFAULT 'tv');
+      CREATE TABLE IF NOT EXISTS move_notes(k INTEGER PRIMARY KEY, to_ts INTEGER, move REAL, status TEXT, tries INTEGER DEFAULT 0,
+        last_try INTEGER, headlines TEXT, driver TEXT, summary TEXT, by TEXT, at INTEGER);
       CREATE TABLE IF NOT EXISTS reactions(ts INTEGER PRIMARY KEY, base REAL, x5 REAL, m5 REAL, m15 REAL, m60 REAL, m240 REAL, src TEXT);
     `);
     // v2 migration: candles made by the first Impact Map release have no 'src' column
@@ -228,6 +230,8 @@ export class IntelHub extends DurableObject {
           return json(this.cached(`impact:${range}:${mode}`, 120e3, () => this.impact(range, mode, now)));
         }
         case "/internal/history": return json(this.ingestHistory(body, now));
+        case "/internal/explain": return json(this.saveMoveNews(body, now));
+        case "/internal/explain/ai": return json(this.saveMoveAI(body, now));
         case "/api/alerts": return json(this.q("SELECT id, ts, kind, ref, severity, title, link FROM alerts ORDER BY ts DESC LIMIT 30"));
         default: return json({ error: "not found" }, 404);
       }
@@ -319,7 +323,7 @@ export class IntelHub extends DurableObject {
     const digestDue = this.get("digest:last", "") !== day && p.h * 60 + p.mi >= digestMin && p.h * 60 + p.mi < digestMin + 120;
     return {
       settings: { feeds: s.feeds, newsQueries: s.newsQueries, gdeltQueries: s.gdeltQueries, gdeltOn: !!s.gdeltOn },
-      history, gnewsPauseUntil: this.get("gnews:pauseUntil", 0), blsV1PauseUntil: this.get("blsv1:pauseUntil", 0),
+      history, explain: this.nextToExplain(now), gnewsPauseUntil: this.get("gnews:pauseUntil", 0), blsV1PauseUntil: this.get("blsv1:pauseUntil", 0),
       pending, budget, calendarDue: now - calLast > 2 * H, snapshot: snap, poll, digestDue,
       macroDue: now - this.get("macro:last", 0) > 2 * H,
       gdeltPauseUntil: this.get("gdelt:pauseUntil", 0),
@@ -763,6 +767,89 @@ export class IntelHub extends DurableObject {
     return { ts: T, base, x5: null, m5: null, m15: mv(15), m60: mv(60), m240: mv(240), src: "15m" };
   }
 
+  // ---------- Why did gold move > $100 in 24h? (any news, not only US releases) ----------
+  yearBands(now) { return this.cached("bands:1y", 20 * MIN, () => bigWindows(this.memCandles(), this.candleIdx(now - 367 * DAY), 100)); }
+  memNotes() {
+    const m = this.M();
+    if (!m.notes) m.notes = this.q("SELECT * FROM move_notes").map((r) => ({ ...r, headlines: JSON.parse(r.headlines || "[]") }));
+    return m.notes;
+  }
+  noteFor(b) { return this.memNotes().find((n) => n.k >= b.from - 12 * H && n.k <= b.to && Math.sign(n.move) === Math.sign(b.move)) || null; }
+  nextToExplain(now) {
+    if (Math.floor(now / MIN) % 2 !== 1) return null;            // every other minute (Google News runs on the even ones)
+    for (const b of this.yearBands(now)) {                        // newest first
+      if (b.to > now - 45 * MIN) continue;                        // window still running
+      const n = this.noteFor(b);
+      if (n && (n.status === "done" || n.tries >= 4 || now - (n.last_try || 0) < 30 * MIN)) continue;
+      return { k: n?.k ?? b.from, from: b.from, to: b.to, move: b.move, needAI: true };
+    }
+    return null;
+  }
+  // Headlines from the window -> ranked list + rules summary. Returns what the AI should read.
+  saveMoveNews(b, now) {
+    const notes = this.memNotes();
+    let n = notes.find((x) => x.k === b.k);
+    if (!n) { n = { k: b.k, to_ts: b.to, move: b.move, status: "pending", tries: 0, headlines: [] }; notes.push(n); }
+    n.tries++; n.last_try = now; n.to_ts = b.to; n.move = b.move;
+    const up = b.move > 0;
+    const seen = [];
+    const cand = [...(b.items || [])];
+    // plus our own stored stories from that window (any category)
+    for (const s of this.q(`SELECT title, first_seen AS published_at, (SELECT publisher FROM articles a WHERE a.story_id=s.id LIMIT 1) AS publisher,
+        (SELECT url FROM articles a WHERE a.story_id=s.id LIMIT 1) AS url FROM stories s WHERE first_seen>=? AND first_seen<=? AND hidden=0 AND severity<=3 LIMIT 40`, b.from - 12 * H, b.to)) cand.push(s);
+    const ranked = [];
+    for (const it of cand) {
+      const title = String(it.title || "").trim();
+      if (!title || title.length < 20) continue;
+      const tok = tokens(title);
+      if (seen.some((x) => jaccard(x, tok).j >= 0.5)) continue;
+      seen.push(tok);
+      const t = " " + title.toLowerCase() + " ";
+      const cls = classify(title, "", this.rules());
+      let score = cls.R;
+      if (/\b(gold|bullion|xau|precious metals?)\b/.test(t)) score += 2;
+      if (/ (as|after|amid|on|following|despite|over) /.test(t)) score += 2;
+      if (DRIVER_RE.test(t)) score += 3;
+      const rise = /\b(jump|jumps|rise|rises|rose|rall(y|ies|ied)|surge|surges|soar|soars|climb|climbs|gain|gains|record|highs?|spike|spikes|rebound)/.test(t);
+      const fall = /\b(fall|falls|fell|drop|drops|slide|slides|slump|slumps|tumble|tumbles|plunge|plunges|sink|sinks|retreat|retreats|loses|lower|crash|selloff|sell-off)/.test(t);
+      const goldDir = /\b(gold|bullion|xau)\b/.test(t) && (rise !== fall) ? (rise ? 1 : -1) : 0;
+      if (goldDir) score += goldDir === (up ? 1 : -1) ? 4 : -4;
+      if (score < 4) continue;
+      ranked.push({ title, url: it.url || null, publisher: it.publisher || it.domain || "", ts: it.published_at || null, score, category: cls.category || null });
+    }
+    ranked.sort((x, y) => y.score - x.score || (x.ts || 0) - (y.ts || 0));
+    n.headlines = ranked.slice(0, 8);
+    if (n.headlines.length) {
+      const top = n.headlines[0];
+      const clause = causeOf(top.title);
+      n.driver = clause ? clause.slice(0, 60) : (CATEGORIES[top.category]?.label || "News flow");
+      n.summary = `Gold ${up ? "rose" : "fell"} $${Math.abs(b.move)} in 24 hours. Most likely driver from that day's news: ${clause ? `“${clause}”` : `“${top.title}”`}` +
+        `${top.publisher ? ` (${top.publisher})` : ""}.` + (n.headlines[1] ? ` Also in the news: “${n.headlines[1].title}”.` : "");
+      n.by = "rules"; n.status = "done";
+    } else {
+      n.summary = b.error ? `News search failed (${b.error}) — will retry.` : `No clear news cause found for this window — the move may have come from flows, positioning or a technical break.`;
+      n.status = b.error ? "pending" : (n.tries >= 3 ? "done" : "pending"); n.by = "rules";
+    }
+    n.at = now;
+    this.run(`INSERT OR REPLACE INTO move_notes(k,to_ts,move,status,tries,last_try,headlines,driver,summary,by,at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+      n.k, n.to_ts, n.move, n.status, n.tries, n.last_try, JSON.stringify(n.headlines), n.driver || null, n.summary, n.by, n.at);
+    this.invalidate("impact:");
+    if (!n.headlines.length) return { k: n.k, facts: null };
+    const fmt = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+    const facts = `Gold (XAUUSD) moved ${b.move > 0 ? "+" : "-"}$${Math.abs(b.move)} between ${fmt(b.from)} and ${fmt(b.to)}.\nHeadlines from that window (best matches first):\n` +
+      n.headlines.map((h, i) => `${i + 1}. ${h.title}${h.publisher ? ` — ${h.publisher}` : ""}${h.ts ? ` (${fmt(h.ts)})` : ""}`).join("\n");
+    return { k: n.k, facts };
+  }
+  saveMoveAI(b, now) {
+    const n = this.memNotes().find((x) => x.k === b.k);
+    if (!n || !b.summary) return { ok: false };
+    n.summary = b.summary; n.driver = b.driver || n.driver; n.by = b.used || "ai"; n.at = now; n.status = "done";
+    if (b.used) { const day = istDay(now), used = this.get("ai:" + day, {}); used[b.used] = (used[b.used] || 0) + 1; this.set("ai:" + day, used); }
+    this.run("UPDATE move_notes SET summary=?, driver=?, by=?, at=?, status='done' WHERE k=?", n.summary, n.driver, n.by, now, n.k);
+    this.invalidate("impact:");
+    return { ok: true };
+  }
+
   impact(range, mode, now) {
     const span = { "1d": DAY, "1w": 7 * DAY, "1m": 31 * DAY, "3m": 92 * DAY, "6m": 183 * DAY, "1y": 366 * DAY }[range];
     const from = now - span;
@@ -820,7 +907,8 @@ export class IntelHub extends DurableObject {
     }
     // ---- 24-hour windows where gold moved more than $100 ----
     const bands = bigWindows(all, this.candleIdx(from - DAY), 100).filter((w) => w.to >= from).map((w) => ({
-      ...w, pins: pins.filter((p) => p.ts >= w.from - H && p.ts <= w.to).map((p) => p.title).slice(0, 4) }));
+      ...w, pins: pins.filter((p) => p.ts >= w.from - H && p.ts <= w.to).map((p) => p.title).slice(0, 4),
+      note: (() => { const n = this.noteFor(w); return n ? { status: n.status, driver: n.driver, summary: n.summary, by: n.by, headlines: n.headlines.slice(0, 4) } : null; })() }));
     // ---- upcoming US releases (7 days) ----
     const up = new Map();
     for (const e of this.q("SELECT * FROM events WHERE country='USD' AND ts>? AND ts<? ORDER BY ts", now, now + 7 * DAY)) {
@@ -1449,4 +1537,14 @@ function bigWindows(a, startIdx, thr) {
   const kept = [];
   for (const w of wins) if (!kept.some((k) => w.from < k.to && w.to > k.from)) kept.push(w);
   return kept.sort((x, y) => y.from - x.from);
+}
+
+const DRIVER_RE = /\b(war|wars|missile|strike|strikes|attack|invasion|ceasefire|truce|nuclear|iran|israel|russia|ukraine|china|taiwan|north korea|election|elections|midterm|midterms|vote|votes|impeach|president|trump|congress|senate|house|shutdown|tariff|tariffs|trade war|sanction|sanctions|fed|powell|fomc|rate cut|rate hike|rates|inflation|cpi|jobs|payrolls|recession|dollar|yields|treasur|bank|banks|crisis|default|downgrade|debt|central bank|etf|safe[- ]haven|geopolitic|tension|tensions|oil|opec)\b/;
+// "Gold jumps as Trump loses midterms" -> "Trump loses midterms"
+function causeOf(title) {
+  const t = String(title).replace(/\s+[-|–]\s+[^-|–]{2,40}$/, "");
+  const m = /\b(?:as|after|amid|on|following|over)\s+(.{8,120})$/i.exec(t);
+  if (!m) return null;
+  const c = m[1].replace(/[.;:,]+$/, "").trim();
+  return /^(the )?(day|week|month|monday|tuesday|wednesday|thursday|friday|track|course|pace)\b/i.test(c) ? null : c.charAt(0).toUpperCase() + c.slice(1);
 }

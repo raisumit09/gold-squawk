@@ -284,3 +284,36 @@ export async function fetchGoldHistory(env, startMs, endMs) {
   }
   return { symbol: "PAXGUSD", rows: [] };
 }
+
+// ---------- News from a past window (to explain big gold moves) ----------
+const ymd = (ms) => new Date(ms).toISOString().slice(0, 10);
+export async function fetchNewsWindow(env, query, fromMs, toMs) {
+  // Google News understands after:/before: (dates are UTC days, "before" is exclusive)
+  const q = `${query} after:${ymd(fromMs - 86400e3)} before:${ymd(toMs + 86400e3)}`;
+  const url = "https://news.google.com/rss/search?q=" + encodeURIComponent(q) + "&hl=en-US&gl=US&ceid=US:en";
+  let items = [], gErr = null;
+  try {
+    const r = await xfetch(env, url, {}, "gnewswin");
+    if (!r.ok) throw new Error(`Google News: HTTP ${r.status}`);
+    items = parseRss(await r.text(), "gnews");
+  } catch (e) { gErr = e; }
+  if (!items.length) {
+    // Bing has no date filter: put the dates into the query and keep only items dated inside the window
+    const d = new Date(fromMs).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+    try { items = await fetchBingNewsAny(env, `${query} ${d}`); }
+    catch (e2) { if (gErr) throw new Error(`${gErr.message}; Bing: ${e2.message}`); throw e2; }
+  }
+  return items.filter((it) => it.published_at >= fromMs - 18 * 3600e3 && it.published_at <= toMs + 6 * 3600e3);
+}
+async function fetchBingNewsAny(env, query) {
+  const r = await xfetch(env, "https://www.bing.com/news/search?q=" + encodeURIComponent(query) + "&format=rss", {}, "bing");
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const xml = await r.text();
+  const blocks = xml.match(/<item\b[\s\S]*?<\/item>/gi) || [];
+  return parseRss(xml, "bing").map((it, i) => {
+    let u = it.url;
+    try { const p = new URL(u); if (/bing\.com$/i.test(p.hostname) && p.searchParams.get("url")) u = p.searchParams.get("url"); } catch {}
+    const src = /<News:Source>([\s\S]*?)<\/News:Source>/i.exec(blocks[i] || "");
+    return { ...it, url: u, domain: domainOf(u), publisher: src ? stripTags(decodeEntities(src[1])) : it.publisher };
+  });
+}

@@ -2,8 +2,8 @@
 // to IntelHub. Each step is isolated: one failing source never stops the rest.
 
 import { fetchFeed, fetchGoogleNews, fetchGdelt, fetchCalendar, fetchBls, fetchFred, sendTelegram, fetchTreasury, fetchDxyDaily,
-  fetchDelta, DELTA_SYMBOLS, fetchBlsV1, fetchFomcStatement, fetchBingNews, fetchBlsFeed, BLS_FEED_OF, fetchGoldHistory } from "./sources.js";
-import { scoreBatch, writeOverview } from "./ai.js";
+  fetchDelta, DELTA_SYMBOLS, fetchBlsV1, fetchFomcStatement, fetchBingNews, fetchBlsFeed, BLS_FEED_OF, fetchGoldHistory, fetchNewsWindow } from "./sources.js";
+import { scoreBatch, writeOverview, explainMove } from "./ai.js";
 import { lookup, parseBls, parseBlsLevels, parseFred, expectedBlsPeriod, parseFomcRate, parseBlsFeedValue } from "./calendar.js";
 
 
@@ -91,6 +91,25 @@ export async function runTick(env, nowArg) {
       const { symbol, rows } = await fetchGoldHistory(env, start, end);
       const r = await hub(env, "/internal/history", { start, end, kind, symbol, rows });
       return r.stored;
+    }, log);
+  }
+
+  // ---- 1d. Why did gold move > $100 in 24h? Search that window's news (any topic: wars, elections, Fed, tariffs…) ----
+  if (plan.explain) {
+    await step(env, "explain", "Big-move explainer (news search)", async () => {
+      const x = plan.explain;
+      const items = [];
+      let error = null;
+      for (const q of ["gold price", "gold (war OR election OR Fed OR tariffs OR dollar OR crisis OR sanctions)"]) {
+        try { items.push(...await fetchNewsWindow(env, q, x.from, x.to)); } catch (e) { error = e.message; }
+      }
+      const r = await hub(env, "/internal/explain", { ...x, items, error: items.length ? null : error });
+      if (r.facts && !plan.pending?.length) {               // don't compete with live news scoring for the AI quota
+        const ai = await explainMove(env, r.facts, plan.budget);
+        if (ai) await hub(env, "/internal/explain/ai", { k: r.k, ...ai });
+      }
+      if (!items.length && error) throw new Error(error);
+      return items.length;
     }, log);
   }
 

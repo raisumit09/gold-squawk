@@ -131,3 +131,19 @@ export async function writeOverview(env, facts, budget) {
   }
   return { text: null, used: null };
 }
+
+// Why did gold move so much in this 24h window? Uses ONLY the supplied headlines.
+export async function explainMove(env, facts, budget) {
+  const system = "You explain big moves in spot gold (XAUUSD) to a trader. Use ONLY the headlines provided — never invent events, numbers or quotes. " +
+    "Write 2-3 short sentences: first the single most likely driver (e.g. an election result, a war escalation, a Fed surprise, tariffs, a data shock), " +
+    "then the transmission to gold (safe-haven demand, USD, real yields, rate expectations), then any secondary driver. " +
+    "If the headlines do not explain the move, say the cause is unclear from news and that positioning/flows may be responsible. " +
+    'Return JSON {"driver":"3-6 word label","summary":"..."}';
+  for (const [name, fn] of providers(env, budget)) {
+    try {
+      const j = extractJson(await fn(env, system, facts));
+      if (j?.summary) return { summary: String(j.summary).slice(0, 700), driver: String(j.driver || "").slice(0, 60), used: name };
+    } catch {}
+  }
+  return null;
+}

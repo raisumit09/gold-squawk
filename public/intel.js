@@ -223,7 +223,7 @@
         </div>
         <div class="imp-cols">
           <div><h4>What moved gold <small id="impcount"></small></h4><div id="implist"></div></div>
-          <div><h4>Big 24-hour moves (over $100)</h4><div id="impbands"></div>
+          <div><h4>Big 24-hour moves (over $100) <small>and why</small></h4><div id="impbands"></div>
             <h4>Coming up (US)</h4><div id="impup"></div>
             <h4>How hard each release hits gold <small>avg move in 5 min · last 12 months</small></h4><div id="impsens"></div></div>
         </div>
@@ -292,7 +292,10 @@
           <div class="tm"><span class="${mvCls(r.x5)}">5m ${usd(r.x5)}</span><span class="${mvCls(r.m15)}">15m ${usd(r.m15)}</span><span class="${mvCls(r.m60)}">1h ${usd(r.m60)}</span><span class="${mvCls(r.m240)}">4h ${usd(r.m240)}</span></div></div>`; }).join("");
     } else {
       tip.innerHTML = `<div class="tt"><b>24h move ${usd(b.move)}</b> <small>${dtIST(b.from)} → ${dtIST(b.to)} IST</small>
-        <div>Gold went from $${b.start.toFixed(2)} to $${b.end.toFixed(2)} (range $${b.lo.toFixed(0)}–$${b.hi.toFixed(0)}).${b.pins.length ? ` Inside this window: ${esc(b.pins.join(", "))}.` : " No tracked US release or S1 headline inside — likely flows, positioning or news outside the US calendar."}</div></div>`;
+        <div>Gold went from $${b.start.toFixed(2)} to $${b.end.toFixed(2)} (range $${b.lo.toFixed(0)}–$${b.hi.toFixed(0)}).</div>
+        ${b.note?.driver ? `<div class="drv">Driver: <b>${esc(b.note.driver)}</b></div>` : ""}
+        <div>${b.note ? esc(b.note.summary) : "Searching that day's news for the cause…"}</div>
+        ${b.pins.length ? `<div class="muted">Releases inside: ${esc(b.pins.join(", "))}</div>` : ""}</div>`;
     }
     const wrap = document.getElementById("impchart"), W = wrap.clientWidth;
     tip.style.display = "block";
@@ -359,9 +362,13 @@
     document.getElementById("impbands").innerHTML = d.bands.length ? d.bands.map((b, i) => `
       <div class="imp-band" data-i="${i}"><span class="imp-mv ${mvCls(b.move)}">${usd(b.move)}</span>
         <div><b>${dIST(b.from)} → ${dIST(b.to)}</b> <small>${tIST(b.from)}–${tIST(b.to)} IST</small>
-        <small>$${b.start.toFixed(0)} → $${b.end.toFixed(0)}${b.pins.length ? ` · ${esc(b.pins.join(", "))}` : ""}</small></div></div>`).join("")
+        <small>$${b.start.toFixed(0)} → $${b.end.toFixed(0)}${b.pins.length ? ` · ${esc(b.pins.join(", "))}` : ""}</small>
+        ${b.note?.driver ? `<div class="drv">${esc(b.note.driver)}</div>` : ""}
+        <div class="bwhy">${b.note ? esc(b.note.summary) : `<span class="muted">Searching that day's news for the cause…</span>`}</div>
+        ${(b.note?.headlines || []).slice(0, 3).map((h) => `<a class="bhl" href="${safeUrl(h.url)}" target="_blank" rel="noopener">${esc(h.title)}${h.publisher ? ` <span class="muted">· ${esc(h.publisher)}</span>` : ""}</a>`).join("")}
+        ${b.note?.by && b.note.by !== "rules" ? `<small class="muted">explained by AI from the headlines above</small>` : ""}</div></div>`).join("")
       : `<div class="empty">No 24-hour window moved more than $100 in this range.</div>`;
-    document.getElementById("impbands").onclick = (e) => { const r = e.target.closest(".imp-band"); if (r) { const b = d.bands[+r.dataset.i]; zoomTo(b.from, b.to); } };
+    document.getElementById("impbands").onclick = (e) => { if (e.target.closest("a")) return; const r = e.target.closest(".imp-band"); if (r) { const b = d.bands[+r.dataset.i]; zoomTo(b.from, b.to); } };
     document.getElementById("impup").innerHTML = d.upcoming.length ? d.upcoming.map((u) => {
       const sens = d.sensitivity.find((s) => s.family === u.family);
       return `<div class="imp-up"><span class="when">${dIST(u.ts)}<br><b>${tIST(u.ts)}</b></span>
