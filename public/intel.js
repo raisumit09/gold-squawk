@@ -52,11 +52,11 @@
     <div class="itabs" id="itabs"></div>
     <div id="ibody"></div>`;
   const body = document.getElementById("ibody");
-  let tab = store.get("tab", "brief");
+  let tab = store.get("tab", "impact");
   let isAdmin = false;
   const wantsAdmin = () => /#admin\b/.test(location.hash);
   function drawTabs() {
-    const tabs = ["brief:Brief", "calendar:Calendar", "news:News", "history:History"];
+    const tabs = ["impact:Impact", "brief:Brief", "calendar:Calendar", "news:News", "history:History"];
     if (isAdmin || wantsAdmin()) tabs.push("settings:Settings");
     if (tab === "settings" && !(isAdmin || wantsAdmin())) tab = "brief";
     document.getElementById("itabs").innerHTML = tabs.map((x) => { const [k, l] = x.split(":"); return `<button data-tab="${k}">${l}</button>`; }).join("");
@@ -88,7 +88,8 @@
     clearInterval(refreshTimer);
     if (!quiet) body.innerHTML = `<div class="empty">Loading…</div>`;
     try {
-      if (tab === "brief") await renderBrief();
+      if (tab === "impact") await renderImpact(quiet);
+      else if (tab === "brief") await renderBrief();
       else if (tab === "calendar") await renderCalendar();
       else if (tab === "news") await renderNews();
       else if (tab === "history") await renderHistory();
@@ -96,7 +97,8 @@
     } catch (e) {
       body.innerHTML = `<div class="empty">Could not load: ${esc(e.message)}</div>`;
     }
-    if (tab !== "settings" && tab !== "history") refreshTimer = setInterval(() => { if (!document.hidden) render(true); }, 60000);
+    if (tab === "impact") refreshTimer = setInterval(() => { if (!document.hidden) renderImpact(true); }, 120000);
+    else if (tab !== "settings" && tab !== "history") refreshTimer = setInterval(() => { if (!document.hidden) render(true); }, 60000);
   }
 
   // ---------- story card ----------
@@ -178,6 +180,129 @@
     }).join("");
   }
   const calHead = `<tr><th>IST</th><th>Ccy</th><th>Event</th><th>Actual</th><th>Consensus</th><th class="hide-m">Previous</th><th class="hide-m">Surprise</th><th class="hide-m">Read</th><th>Bias</th></tr>`;
+
+  // ---------- IMPACT MAP: XAUUSD chart + what moved it and why ----------
+  let lwcP = null, impRange = store.get("irange", "1w"), impChart = null, impSeries = null, impData = null, impSel = null;
+  const loadLwc = () => lwcP || (lwcP = new Promise((ok, no) => {
+    if (window.LightweightCharts) return ok();
+    const s = document.createElement("script"); s.src = "/vendor/lightweight-charts.js"; s.onload = ok; s.onerror = () => { lwcP = null; no(new Error("chart library failed to load")); };
+    document.head.appendChild(s);
+  }));
+  const IST_OFF = 19800; // chart shows IST
+  const toBar = (ms, bar) => Math.floor(ms / bar) * bar / 1000 + IST_OFF;
+  const usd = (m, d = 0) => m == null ? "—" : (m > 0 ? "+" : m < 0 ? "−" : "±") + "$" + Math.abs(m).toFixed(Math.abs(m) < 10 ? 1 : d);
+  const mvCls = (m) => m == null ? "" : m > 0 ? "up" : m < 0 ? "dn" : "";
+  const pinLabel = (p) => p.kind === "news" ? "News" : p.title.replace(/^US /, "");
+  async function renderImpact(quiet) {
+    const d = await api("/api/impact?range=" + impRange);
+    impData = d;
+    if (!quiet || !document.getElementById("impchart")) {
+      body.innerHTML = `
+        <div class="imp-head">
+          <div><b>Impact map · XAUUSD</b><small>What moved gold, by how much, and why. Pins = high-impact US data &amp; S1 news.</small></div>
+          <div class="seg" id="imprange">${["1d", "1w", "1m", "3m"].map((r) => `<button data-r="${r}" class="${r === impRange ? "on" : ""}">${r.toUpperCase()}</button>`).join("")}</div>
+        </div>
+        <div class="imp-chart" id="impchart"><div class="empty">Loading chart…</div></div>
+        <div class="imp-detail" id="impdetail"></div>
+        <div class="imp-cols">
+          <div><h4>What moved gold</h4><div id="implist"></div></div>
+          <div><h4>Coming up (US, high impact)</h4><div id="impup"></div><h4>How hard each event hits gold</h4><div id="impsens"></div></div>
+        </div>
+        <div class="disc">Moves are XAUUSD from the last close before the release to 15 min / 60 min / 4 h after, measured from this app's own price feed. History builds up from when the feed started${d.dataSince ? ` (${dIST(d.dataSince)})` : ""}. "Why" is a rules-based reading of the surprise, not a guarantee. Not financial advice.</div>`;
+      document.getElementById("imprange").onclick = (e) => {
+        const b = e.target.closest("button[data-r]"); if (!b) return;
+        impRange = b.dataset.r; store.set("irange", impRange); impSel = null; renderImpact(false);
+      };
+      try { await loadLwc(); } catch (e) { document.getElementById("impchart").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+      buildChart();
+    } else updateChart();
+    drawImpactLists();
+  }
+  function buildChart() {
+    const el = document.getElementById("impchart");
+    if (!el || !window.LightweightCharts) return;
+    if (impChart) { try { impChart.remove(); } catch {} impChart = null; }
+    el.innerHTML = "";
+    if (!impData.candles.length) { el.innerHTML = `<div class="empty">No XAUUSD price history yet for this range. The chart fills in as TradingView ticks arrive.</div>`; return; }
+    const LW = window.LightweightCharts;
+    impChart = LW.createChart(el, { autoSize: true, height: 320,
+      layout: { background: { color: "transparent" }, textColor: "#9aa3b2", fontSize: 11 },
+      grid: { vertLines: { color: "rgba(255,255,255,.04)" }, horzLines: { color: "rgba(255,255,255,.05)" } },
+      rightPriceScale: { borderColor: "rgba(255,255,255,.1)" },
+      timeScale: { borderColor: "rgba(255,255,255,.1)", timeVisible: true, secondsVisible: false },
+      crosshair: { mode: 0 }, localization: { priceFormatter: (p) => p.toFixed(2) } });
+    impSeries = impChart.addCandlestickSeries({ upColor: "#26a69a", downColor: "#ef5350", borderVisible: false, wickUpColor: "#26a69a", wickDownColor: "#ef5350" });
+    updateChart();
+    impChart.timeScale().fitContent();
+    impChart.subscribeClick((prm) => {
+      if (!prm.time) return;
+      const hit = impData.pins.filter((p) => Math.abs(toBar(p.ts, impData.bar) - prm.time) * 1000 <= impData.bar);
+      if (hit.length) selectPin(hit[0], false);
+    });
+  }
+  function updateChart() {
+    if (!impSeries) return;
+    const bar = impData.bar;
+    impSeries.setData(impData.candles.map((c) => ({ time: c.t / 1000 + IST_OFF, open: c.o, high: c.h, low: c.l, close: c.c })));
+    const first = impData.candles[0]?.t ?? Infinity;
+    const markers = impData.pins.filter((p) => p.ts >= first).map((p) => {
+      const m = p.reaction?.m60, up = m != null ? m > 0 : p.bias === "BULLISH";
+      return { time: toBar(p.ts, bar), position: up ? "belowBar" : "aboveBar", shape: up ? "arrowUp" : "arrowDown",
+        color: m == null ? "#8a93a5" : up ? "#26a69a" : "#ef5350",
+        text: `${pinLabel(p)}${p.matched === true ? " ✓" : p.matched === false ? " ✗" : ""}${m != null ? " " + usd(m) : ""}`, id: String(p.ts) };
+    }).sort((a, b) => a.time - b.time);
+    impSeries.setMarkers(markers);
+  }
+  function selectPin(p, zoom) {
+    impSel = p.ts;
+    const r = p.reaction || {};
+    const lines = (p.lines || []).map((l) => `<tr><td>${esc(l.name)}</td><td><b>${esc(l.actual ?? "—")}</b></td><td>${esc(l.consensus ?? "—")}</td><td>${esc(l.previous ?? "—")}</td><td>${esc(l.verdict ?? "")}</td></tr>`).join("");
+    document.getElementById("impdetail").innerHTML = `
+      <div class="imp-card sel">
+        <div class="imp-t">${p.kind === "news" ? "📰" : "📊"} <b>${esc(p.title)}</b> <small>${dIST(p.ts)} · ${tIST(p.ts)} IST</small> ${biasBadge(p.bias)}</div>
+        <div class="imp-why">${esc(p.why)}</div>
+        <div class="imp-moves"><span>Gold before <b>${r.base != null ? "$" + r.base.toFixed(2) : "—"}</b></span>
+          <span class="${mvCls(r.m15)}">15m <b>${usd(r.m15)}</b></span><span class="${mvCls(r.m60)}">60m <b>${usd(r.m60)}</b></span><span class="${mvCls(r.m240)}">4h <b>${usd(r.m240)}</b></span>
+          ${p.matched === true ? `<span class="ok">✓ moved as the call said</span>` : p.matched === false ? `<span class="bad">✗ moved against the call</span>` : ""}</div>
+        ${lines ? `<table class="imp-tbl"><tr><th>Release</th><th>Actual</th><th>Expected</th><th>Prev</th><th></th></tr>${lines}</table>` : ""}
+        ${p.kind === "news" ? `<button class="linkbtn" data-story="${p.id}">Open story →</button>` : ""}
+      </div>`;
+    const sb = document.querySelector("#impdetail [data-story]"); if (sb) sb.onclick = () => openStory(+sb.dataset.story);
+    document.querySelectorAll("#implist .imp-row").forEach((x) => x.classList.toggle("on", +x.dataset.ts === p.ts));
+    if (zoom && impChart) {
+      const t = toBar(p.ts, impData.bar), w = impData.bar / 1000 * 40;
+      impChart.timeScale().setVisibleRange({ from: t - w, to: t + w });
+    }
+    if (zoom) document.getElementById("impchart").scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+  function drawImpactLists() {
+    const d = impData;
+    document.getElementById("implist").innerHTML = d.pins.length ? d.pins.map((p) => {
+      const m = p.reaction?.m60;
+      return `<div class="imp-row ${impSel === p.ts ? "on" : ""}" data-ts="${p.ts}">
+        <div class="imp-mv ${mvCls(m)}">${m == null ? "—" : usd(m)}<small>60m</small></div>
+        <div><b>${esc(p.title)}</b> <small>${dIST(p.ts)} ${tIST(p.ts)}</small>
+          ${p.matched === true ? `<span class="ok">✓</span>` : p.matched === false ? `<span class="bad">✗</span>` : ""}
+          <div class="imp-why s">${esc(p.why)}</div></div></div>`;
+    }).join("") : `<div class="empty">No high-impact releases or S1 news with recorded data in this range yet.</div>`;
+    document.getElementById("implist").onclick = (e) => {
+      const row = e.target.closest(".imp-row"); if (!row) return;
+      const p = d.pins.find((x) => x.ts === +row.dataset.ts); if (p) selectPin(p, true);
+    };
+    document.getElementById("impup").innerHTML = d.upcoming.length ? d.upcoming.map((u) => {
+      const sens = d.sensitivity.find((s) => u.title.toLowerCase().includes(s.family.split(" ")[0].toLowerCase()));
+      return `<div class="imp-up"><span class="when">${dIST(u.ts)}<br><b>${tIST(u.ts)}</b></span>
+        <div><b>${esc(u.title)}</b>${u.lines.map((l) => `<small>${esc(l.name)} · exp ${esc(l.consensus ?? "—")} · prev ${esc(l.previous ?? "—")}</small>`).join("")}
+        ${sens ? `<small class="hint">Typically moves gold ~$${sens.avg} in 60m (${sens.n} seen)</small>` : ""}</div></div>`;
+    }).join("") : `<div class="empty">Nothing high-impact in the next 7 days.</div>`;
+    const max = Math.max(1, ...d.sensitivity.map((s) => s.avg));
+    document.getElementById("impsens").innerHTML = d.sensitivity.length ? d.sensitivity.map((s) => `
+      <div class="sens"><span>${esc(s.family)}</span><div class="bar"><i style="width:${(s.avg / max * 100).toFixed(0)}%"></i></div>
+        <b>$${s.avg}</b><small>${s.n}× ${s.hitRate != null ? `· call right ${s.hitRate}%` : ""}</small></div>`).join("")
+      : `<div class="empty">Builds up after a few releases with price data.</div>`;
+    if (impSel) { const p = d.pins.find((x) => x.ts === impSel); if (p) selectPin(p, false); }
+    else if (d.pins[0]) selectPin(d.pins[0], false);
+  }
 
   async function renderBrief() {
     const [b, dg] = await Promise.all([api("/api/brief"), api("/api/digest")]);

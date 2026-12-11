@@ -11,7 +11,7 @@ import { assess, lookup, spokenEvent, fmtValue } from "./calendar.js";
 import { DEFAULT_FEEDS, DEFAULT_NEWS_QUERIES, DEFAULT_GDELT_QUERIES, sendTelegram } from "./sources.js";
 import { tokens, jaccard, urlKey, istDay, istHHMM, hhmmToMin, istParts, inQuietHours, escapeHtml, clampWords } from "./text.js";
 
-const H = 3600e3, MIN = 60e3, DAY = 24 * H;
+const H = 3600e3, MIN = 60e3, DAY = 24 * H, C15 = 15 * MIN;
 const GOLD = "XAUUSD";
 const MACRO_LABEL = { DXY: "US Dollar Index", US10Y: "US 10Y yield", US02Y: "US 2Y yield", US30Y: "US 30Y yield",
   DFII10: "10Y real yield (TIPS)", DGS10: "US 10Y yield", DGS2: "US 2Y yield", DTWEXBGS: "Broad USD index" };
@@ -75,6 +75,8 @@ export class IntelHub extends DurableObject {
       CREATE INDEX IF NOT EXISTS ev_goldat ON events(gold_at_ts);
       CREATE INDEX IF NOT EXISTS al_ts ON alerts(ts);
       CREATE INDEX IF NOT EXISTS dg_ts ON digests(ts);
+      CREATE INDEX IF NOT EXISTS st_sev ON stories(severity, first_seen);
+      CREATE TABLE IF NOT EXISTS candles(ts INTEGER PRIMARY KEY, o REAL, h REAL, l REAL, c REAL);
     `);
   }
 
@@ -181,6 +183,7 @@ export class IntelHub extends DurableObject {
     try {
       switch (p) {
         case "/internal/usage": return json({ totalReads: this.rr || 0, totalWrites: this.rw || 0, byPath: this.usage || {} });
+        case "/internal/seedimpact": if (this.env.TEST_MOCK_BASE) return json(this.seedImpact(now)); return json({ error: "dev only" }, 403);
         case "/internal/seed": if (this.env.TEST_MOCK_BASE) return json(this.seed(now)); return json({ error: "dev only" }, 403);
         // internal (called only by the Worker)
         case "/internal/plan": return json(this.plan(now));
@@ -214,6 +217,10 @@ export class IntelHub extends DurableObject {
           if (request.method === "POST") return json(this.createTrade(body, now));
           return json(this.listTrades(now));
         case "/api/trades/update": return json(this.updateTrade(body, now));
+        case "/api/impact": {
+          const range = ["1d", "1w", "1m", "3m"].includes(url.searchParams.get("range")) ? url.searchParams.get("range") : "1w";
+          return json(this.cached("impact:" + range, 120e3, () => this.impact(range, now)));
+        }
         case "/api/alerts": return json(this.q("SELECT id, ts, kind, ref, severity, title, link FROM alerts ORDER BY ts DESC LIMIT 30"));
         default: return json({ error: "not found" }, 404);
       }
@@ -223,6 +230,42 @@ export class IntelHub extends DurableObject {
   }
 
   // Dev-only: a realistic day of data to measure query cost.
+  seedImpact(now) {
+    // dev only: 12 days of XAUUSD ticks with jumps at realistic releases
+    const E = [ // [hoursAgo, title, actual, consensus, previous, verdict, bias, jump60]
+      [24 * 9 + 5, "Non-Farm Employment Change", "64K", "50K", "119K", "Stronger", "BEARISH", -18],
+      [24 * 9 + 5, "Unemployment Rate", "4.6%", "4.4%", "4.4%", "Weaker", "BULLISH", 0],
+      [24 * 6 + 5, "Unemployment Claims", "236K", "220K", "191K", "Weaker", "BULLISH", 9],
+      [24 * 2 + 5, "CPI m/m", "0.4%", "0.3%", "0.3%", "Hotter", "BEARISH", -31],
+      [24 * 2 + 5, "Core CPI m/m", "0.3%", "0.3%", "0.2%", "In line", "NEUTRAL", 0],
+      [24 * 1 + 2, "Federal Funds Rate", "3.75%", "3.75%", "4.00%", "In line", "NEUTRAL", 6],
+      [6, "Unemployment Claims", "214K", "225K", "236K", "Stronger", "BULLISH", -7],
+    ];
+    const jumps = new Map();
+    for (const e of E) {
+      const ts = Math.floor((now - e[0] * H) / C15) * C15 + 30 * MIN;
+      this.run(`INSERT OR REPLACE INTO events(id,title,country,ts,impact,forecast,previous,consensus,actual,verdict,gold_bias,actual_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, "seed-" + e[1] + ts, e[1], "USD", ts, "High", e[3], e[4], e[3], e[2], e[5], e[6], ts);
+      jumps.set(ts, (jumps.get(ts) || 0) + e[7]);
+    }
+    for (const [h, t, c] of [[30, "CPI m/m", "0.3%"], [30, "Core CPI m/m", "0.3%"], [80, "Non-Farm Employment Change", "45K"]])
+      this.run("INSERT OR REPLACE INTO events(id,title,country,ts,impact,forecast,previous,consensus) VALUES(?,?,?,?,?,?,?,?)", "up-" + t + h, t, "USD", now + h * H, "High", c, "0.4%", c);
+    const sts = now - 4 * DAY;
+    this.run(`INSERT INTO stories(title,first_seen,last_updated,category,tokens,status,gold_bias,gold_conf,why_gold,severity,priority,hidden,r,i,c)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,0,5,5,4)`, "Israel strikes Iranian energy facilities; oil jumps 6%", sts, sts, "geo", "[]", "scored", "BULLISH", "HIGH",
+      "Escalation raises safe-haven demand for gold.", 1, 200);
+    jumps.set(Math.floor(sts / C15) * C15, 22);
+    let p = 4180, t0 = now - 12 * DAY;
+    this.run("DELETE FROM ticks WHERE symbol=?", GOLD); this.run("DELETE FROM candles");
+    for (let ts = t0; ts < now; ts += 2 * MIN) {
+      const b = Math.floor(ts / C15) * C15;
+      for (const [jt, j] of jumps) if (ts >= jt && ts < jt + 60 * MIN) p += j / 30;
+      p += (Math.sin(ts / 7e6) * 0.15) + (((ts * 9301 + 49297) % 233280) / 233280 - 0.5) * 1.6;
+      this.run("INSERT INTO ticks(ts,symbol,price,source) VALUES(?,?,?,?)", ts, GOLD, +p.toFixed(2), "TradingView");
+    }
+    this.set("candles:v1", 0); const m = this.M(); m.candles = null; this.invalidate("");
+    return { ok: true };
+  }
   seed(now) {
     const cats = Object.keys(CATEGORIES);
     for (let i = 0; i < 1000; i++) {
@@ -545,7 +588,112 @@ export class IntelHub extends DurableObject {
     const sym = String(symbol).toUpperCase();
     this.run("INSERT INTO ticks(ts, symbol, price, source) VALUES(?,?,?,?)", ts, sym, p, source);
     if (!/daily/i.test(source)) this.pushTick(sym, ts, p);
-    if (sym === GOLD && source !== "Simulated") this.checkTrades(p, ts);
+    if (sym === GOLD && source !== "Simulated") { this.checkTrades(p, ts); if (!/daily/i.test(source)) this.addCandle(ts, p); }
+  }
+
+  // ======================= IMPACT MAP (XAUUSD only) =======================
+  // 15-minute XAUUSD candles: kept in memory, persisted 1 row per bucket.
+  memCandles() {
+    const m = this.M();
+    if (m.candles) return m.candles;
+    if (!this.get("candles:v1")) {           // one-time backfill from stored ticks
+      const map = new Map();
+      for (const r of this.q("SELECT ts, price FROM ticks WHERE symbol=? AND source NOT IN ('Simulated') AND source NOT LIKE '%daily%' ORDER BY ts", GOLD)) {
+        const b = Math.floor(r.ts / C15) * C15, k = map.get(b);
+        if (!k) map.set(b, [b, r.price, r.price, r.price, r.price]); else { k[2] = Math.max(k[2], r.price); k[3] = Math.min(k[3], r.price); k[4] = r.price; }
+      }
+      for (const c of map.values()) this.run("INSERT OR REPLACE INTO candles(ts,o,h,l,c) VALUES(?,?,?,?,?)", ...c);
+      this.set("candles:v1", Date.now());
+    }
+    m.candles = this.q("SELECT ts, o, h, l, c FROM candles WHERE ts>=? ORDER BY ts", Date.now() - 100 * DAY).map((r) => [r.ts, r.o, r.h, r.l, r.c]);
+    return m.candles;
+  }
+  addCandle(ts, p) {
+    const b = Math.floor(ts / C15) * C15;
+    this.run(`INSERT INTO candles(ts,o,h,l,c) VALUES(?,?,?,?,?) ON CONFLICT(ts) DO UPDATE SET h=MAX(h,excluded.h), l=MIN(l,excluded.l), c=excluded.c`, b, p, p, p, p);
+    const arr = this.M().candles;
+    if (!arr) return;
+    const last = arr[arr.length - 1];
+    if (last && last[0] === b) { last[2] = Math.max(last[2], p); last[3] = Math.min(last[3], p); last[4] = p; }
+    else if (!last || b > last[0]) arr.push([b, p, p, p, p]);
+    this.invalidate("impact:");
+  }
+  // XAUUSD price at time T = close of the last 15m candle that ended at or before T (null if no data nearby).
+  closeAt(T, tol = 45 * MIN) {
+    const a = this.memCandles();
+    let lo = 0, hi = a.length - 1, ans = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (a[mid][0] + C15 <= T) { ans = mid; lo = mid + 1; } else hi = mid - 1; }
+    return ans >= 0 && T - (a[ans][0] + C15) <= tol ? a[ans][4] : null;
+  }
+
+  impact(range, now) {
+    const span = { "1d": DAY, "1w": 7 * DAY, "1m": 31 * DAY, "3m": 92 * DAY }[range];
+    const from = now - span;
+    const bar = range === "1d" || range === "1w" ? C15 : H;
+    // candles (aggregate to 1h for long ranges)
+    const out = [];
+    for (const c of this.memCandles()) {
+      if (c[0] < from) continue;
+      const b = Math.floor(c[0] / bar) * bar, last = out[out.length - 1];
+      if (last && last.t === b) { last.h = Math.max(last.h, c[2]); last.l = Math.min(last.l, c[3]); last.c = c[4]; }
+      else out.push({ t: b, o: c[1], h: c[2], l: c[3], c: c[4] });
+    }
+    const reaction = (ts) => {
+      const base = this.closeAt(ts, 60 * MIN);
+      if (base === null) return null;
+      const mv = (m) => { const p = this.closeAt(ts + m * MIN + C15, 30 * MIN); return p === null || (ts + m * MIN > now) ? null : +(p - base).toFixed(2); };
+      return { base, m15: mv(15), m60: mv(60), m240: mv(240) };
+    };
+    const pins = [];
+    // 1) High-impact US releases, merged when they land together (CPI m/m + Core + y/y)
+    const evs = this.q("SELECT * FROM events WHERE country='USD' AND impact='High' AND ts>=? AND ts<=? ORDER BY ts", from, now);
+    const groups = new Map();
+    for (const e of evs) { const g = groups.get(e.ts) || []; g.push(e); groups.set(e.ts, g); }
+    for (const [ts, list] of groups) {
+      const named = list.map((e) => ({ ...e, name: lookup(e.title, e.country)?.name || e.title }));
+      const withData = named.filter((e) => e.actual);
+      const lead = [...withData].sort((x, y) => ((y.gold_bias && y.gold_bias !== "NEUTRAL") - (x.gold_bias && x.gold_bias !== "NEUTRAL")) ||
+        Math.abs(y.surprise_pct ?? y.surprise ?? 0) - Math.abs(x.surprise_pct ?? x.surprise ?? 0))[0] || named[0];
+      const r = reaction(ts);
+      pins.push({ kind: "data", ts, family: familyOf(lead.name), title: familyOf(lead.name) === "Other" ? lead.name : familyTitle(lead.name),
+        bias: lead.gold_bias || null, verdict: lead.verdict || null,
+        lines: named.map((e) => ({ name: e.name, actual: e.actual, consensus: e.consensus ?? e.forecast, previous: e.previous, verdict: e.verdict })),
+        reaction: r, why: whyData(lead, r) });
+    }
+    // 2) S1 news (not a duplicate of a release within 30 min; max 3 a day)
+    const perDay = {};
+    for (const s of this.q("SELECT id, title, first_seen, gold_bias, gold_conf, why_gold, category FROM stories WHERE severity=1 AND hidden=0 AND first_seen>=? ORDER BY priority DESC", from)) {
+      if ([...groups.keys()].some((t) => Math.abs(t - s.first_seen) < 30 * MIN)) continue;
+      const d = istDay(s.first_seen);
+      if ((perDay[d] = (perDay[d] || 0) + 1) > 3) continue;
+      const r = reaction(s.first_seen);
+      pins.push({ kind: "news", id: s.id, ts: s.first_seen, family: "Major news", title: s.title, bias: s.gold_bias, conf: s.gold_conf,
+        category: CATEGORIES[s.category]?.label || s.category, reaction: r, why: whyNews(s, r) });
+    }
+    pins.sort((a, b) => b.ts - a.ts);
+    for (const p of pins) p.matched = p.reaction?.m60 == null || !["BULLISH", "BEARISH"].includes(p.bias) ? null
+      : (p.bias === "BULLISH") === (p.reaction.m60 > 0);
+    // 3) Upcoming high-impact US releases (7 days), merged by time
+    const up = new Map();
+    for (const e of this.q("SELECT * FROM events WHERE country='USD' AND impact='High' AND ts>? AND ts<? ORDER BY ts", now, now + 7 * DAY)) {
+      const name = lookup(e.title, e.country)?.name || e.title;
+      const g = up.get(e.ts) || { ts: e.ts, title: familyOf(name) === "Other" ? name : familyTitle(name), lines: [] };
+      g.lines.push({ name, consensus: e.consensus ?? e.forecast ?? null, previous: e.previous });
+      up.set(e.ts, g);
+    }
+    // 4) Sensitivity: average absolute 60-min XAUUSD move per event family (all stored history)
+    const sens = {};
+    for (const p of pins) {
+      const m = p.reaction?.m60; if (m == null) continue;
+      const f = sens[p.family] = sens[p.family] || { family: p.family, n: 0, sum: 0, hits: 0, called: 0 };
+      f.n++; f.sum += Math.abs(m);
+      if (p.matched !== null) { f.called++; f.hits += p.matched ? 1 : 0; }
+    }
+    const first = this.memCandles()[0];
+    return { range, bar, now, candles: out, pins, upcoming: [...up.values()],
+      sensitivity: Object.values(sens).map((f) => ({ family: f.family, n: f.n, avg: +(f.sum / f.n).toFixed(1), hitRate: f.called ? Math.round(f.hits / f.called * 100) : null }))
+        .sort((a, b) => b.avg - a.avg),
+      dataSince: first ? first[0] : null };
   }
 
   // ======================= TRADE ALERTS =======================
@@ -1055,3 +1203,51 @@ function spokenPrice(v) {
   return dec[0] !== "0" ? `${w} point ${dec[0]}` : w;
 }
 
+
+// ---------- Impact map helpers ----------
+function familyOf(name) {
+  const n = String(name || "");
+  if (/PCE/i.test(n)) return "PCE inflation";
+  if (/CPI/i.test(n)) return "CPI inflation";
+  if (/PPI/i.test(n)) return "PPI";
+  if (/Payroll|Non-?Farm|Unemployment Rate|Hourly Earnings/i.test(n)) return "Jobs report";
+  if (/Claims/i.test(n)) return "Jobless claims";
+  if (/Fed Funds|FOMC|Federal Funds/i.test(n)) return "Fed decision";
+  if (/GDP/i.test(n)) return "GDP";
+  if (/Retail/i.test(n)) return "Retail sales";
+  if (/JOLTS/i.test(n)) return "JOLTS";
+  if (/ISM/i.test(n)) return "ISM";
+  return "Other";
+}
+function familyTitle(name) {
+  const f = familyOf(name);
+  return { "CPI inflation": "US CPI", "PCE inflation": "US PCE", "PPI": "US PPI", "Jobs report": "US jobs report", "Jobless claims": "US jobless claims",
+    "Fed decision": "Fed decision", "GDP": "US GDP", "Retail sales": "US retail sales", "JOLTS": "US JOLTS", "ISM": "US ISM" }[f] || name;
+}
+const CHAIN = {
+  hot: { BEARISH: "markets priced a more hawkish Fed → higher yields and USD → pressure on gold", BULLISH: "markets priced a more dovish Fed → lower yields and USD → support for gold" },
+  strong: { BEARISH: "less need for Fed cuts → yields and USD up → pressure on gold", BULLISH: "more room for Fed cuts → yields and USD down → support for gold" },
+  weak: { BULLISH: "softer labour market → more dovish Fed pricing → USD and yields lower → support for gold", BEARISH: "firmer labour market → less dovish Fed pricing → USD and yields higher → pressure on gold" },
+  rates: { BEARISH: "a more hawkish Fed path → higher yields and USD → pressure on gold", BULLISH: "a more dovish Fed path → lower yields and USD → support for gold" },
+};
+function moveWords(m) { return `${m > 0 ? "rose" : "fell"} $${Math.abs(m).toFixed(m && Math.abs(m) < 10 ? 1 : 0)}`; }
+function whyData(e, r) {
+  const name = e.name || e.title;
+  const fig = e.actual ? ` (${e.actual} vs ${e.consensus ?? e.forecast ?? "n/a"} expected)` : "";
+  if (!e.actual) return `${name}: actual not recorded yet${r?.m60 != null ? `; gold ${moveWords(r.m60)} in the hour after` : ""}.`;
+  if (!r || r.m60 == null) return `${name} came in ${String(e.verdict || "").toLowerCase()}${fig}. No XAUUSD price data around the release to measure the reaction.`;
+  const m = r.m60;
+  if (Math.abs(m) < 3) return `Gold barely moved (${m >= 0 ? "+" : "−"}$${Math.abs(m).toFixed(1)} in 60 min) after ${name}${fig} — the print didn't change the Fed outlook much.`;
+  if (!e.gold_bias || e.gold_bias === "NEUTRAL") return `${name} was in line${fig}; gold ${moveWords(m)} in 60 min on other drivers (USD, yields, risk mood).`;
+  const reg = lookup(e.title, e.country);
+  const fits = (e.gold_bias === "BULLISH") === (m > 0);
+  if (fits) return `Gold ${moveWords(m)} in 60 min: ${name} came in ${String(e.verdict).toLowerCase()}${fig} → ${CHAIN[reg?.higher]?.[e.gold_bias] || "the surprise shifted Fed expectations"}.`;
+  return `Gold ${moveWords(m)} in 60 min despite a ${String(e.verdict).toLowerCase()} ${name}${fig} — the surprise was likely priced in, or other drivers (USD, positioning, risk) dominated.`;
+}
+function whyNews(s, r) {
+  if (!r || r.m60 == null) return `${s.why_gold || "Major news flagged S1."} (No XAUUSD price data around it to measure the reaction.)`;
+  const m = r.m60, fits = (s.gold_bias === "BULLISH") === (m > 0);
+  if (Math.abs(m) < 3) return `Gold barely moved (${m >= 0 ? "+" : "−"}$${Math.abs(m).toFixed(1)} in 60 min) — the market looked through this headline.`;
+  return fits ? `Gold ${moveWords(m)} in 60 min. ${s.why_gold || ""}`.trim()
+    : `Gold ${moveWords(m)} in 60 min, against the expected ${String(s.gold_bias).toLowerCase()} read — other drivers outweighed this headline.`;
+}

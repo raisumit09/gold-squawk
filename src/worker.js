@@ -54,6 +54,7 @@ export default {
       if (path === "/api/run") { const log = await runTick(env); return json({ ok: true, log }); }
       if (path === "/api/config") return json(configFlags(env));
       if (path === "/api/dev/usage" && env.TEST_MOCK_BASE) return intelStub(env).fetch("https://intel/internal/usage");
+      if (path === "/api/dev/seedimpact" && env.TEST_MOCK_BASE) return intelStub(env).fetch("https://intel/internal/seedimpact", { method: "POST" });
       if (path === "/api/dev/seed" && env.TEST_MOCK_BASE) return intelStub(env).fetch("https://intel/internal/seed", { method: "POST" });
       if (path === "/api/tokens") return tokens(env, ctx);
       if (path === "/api/trades" && request.method === "POST") {
